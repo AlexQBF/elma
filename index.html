@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light only">
 <title>ELMA365 demo · коммерческий блок</title>
 <meta name="description" content="Прототип системы учёта МПФ, переработки и реализации драгметаллов.">
 <!-- Yandex.Metrika counter -->
@@ -21,6 +22,7 @@
 <style>
 *{box-sizing:border-box}
 :root{
+  color-scheme:light only !important; /* страница светлая: поля и списки не должны перекрашиваться под тёмную тему окна просмотра */
   --bg:#f2f4f7;--panel:#fff;--line:#e3e7ee;--line2:#d4d9e2;
   --text:#1f2937;--muted:#6b7280;--muted2:#9aa3b2;
   --accent:#2f6fed;--accent-h:#2458c7;--accent-bg:#eaf1fe;
@@ -30,6 +32,9 @@
   --font:-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif;
 }
 html,body{margin:0;height:100%}
+/* поля и списки: явный цвет текста — не зависит от тёмной темы окна просмотра */
+input,select,textarea{color:#000;color-scheme:light only}
+select option{color:#000;background:#fff}
 body{font-family:var(--font);font-size:13px;color:var(--text);background:var(--bg);line-height:1.4}
 a{color:var(--accent);text-decoration:none;cursor:pointer}
 a:hover{text-decoration:underline}
@@ -915,16 +920,30 @@ function reconcileTxs(basisField, basisId, wanted) {
 function findProcContract(assetId, procId, productId, dateIso) {
   return DB.procContracts.find(c => c.assetId === assetId && c.procId === procId && c.productId === productId && c.status === 'Действует' && c.dateFrom <= dateIso && c.dateTo >= dateIso) || null;
 }
-function contractConditions(cid) { return DB.conditions.filter(c => c.contractId === cid).sort((a, b) => a.order - b.order); }
-function contractRules(cid) { return DB.rules.filter(r => r.contractId === cid).sort((a, b) => a.metal.localeCompare(b.metal) || (a.type === 'final') - (b.type === 'final') || a.seq - b.seq); }
-function pickCondition(cid, chem) {
-  return contractConditions(cid).find(c => METALS.every(m => chem[m + '_conc'] >= c[m + '_from'] && chem[m + '_conc'] <= c[m + '_to'])) || null;
+function contractConditions(cid) { return DB.conditions.filter(c => c.contractId === cid).sort((a, b) => a.metal.localeCompare(b.metal) || b.from - a.from); }
+/* v1.9.4: вместо «категорий» — таблица извлечения договора: по каждому металлу отдельно «содержание от–до → извлечение, %».
+   Строка подбирается по химии партии; тарифа и стоимости переработки в модели больше нет */
+function extrRow(cid, metal, conc) { return DB.conditions.find(c => c.contractId === cid && c.metal === metal && conc >= c.from && conc <= c.to) || null; }
+function extrMissing(cid, chem) { return METALS.filter(m => (chem[m + '_conc'] || 0) > 0 && !extrRow(cid, m, chem[m + '_conc'])); }
+function pickExtr(cid, chem) { // { Au, Ag } в процентах; null — если для металла, который есть в партии, строки в таблице нет
+  const out = {};
+  for (const m of METALS) { const conc = chem[m + '_conc'] || 0; if (conc <= 0) { out[m] = null; continue; } const r = extrRow(cid, m, conc); if (!r) return null; out[m] = r.extr; }
+  return out;
 }
-function contractVolumeUsed(cid, metal) {
-  const sc = DB.salesContracts.filter(c => c.procContractId === cid && c.status !== 'Отменена' && dealMetal(c) === metal);
-  const tr = DB.transfers.filter(t => t.status === 'Проведено' && t[metal + '_procContractId'] === cid);
-  return r1(sum(sc, c => c.mass) + sum(tr, t => t[metal + '_mass']));
+function extrLabel(ex) { return ex ? METALS.filter(m => ex[m] != null).map(m => `${m} ${fmtPct(ex[m])}`).join(' · ') || '—' : null; }
+/* дата, на которую для партии подбирается договор до приёмки: факт приёмки, иначе ожидаемая приёмка (как в прогнозе начислений) */
+function lotContractDate(sh) { return sh.acceptFact || expectedAccept(sh) || sh.sentFact || DB.today; }
+function contractRules(cid) { return DB.rules.filter(r => r.contractId === cid).sort((a, b) => a.metal.localeCompare(b.metal) || String(a.outputProductId || '').localeCompare(String(b.outputProductId || '')) || (a.type === 'final') - (b.type === 'final') || a.seq - b.seq); }
+/* v1.9.3: срок правила — в рабочих или календарных днях; правило может относиться к одному виду готовой продукции;
+   предварительное начисление — доля от массы металла по нашей химии (как в договорах: «не менее 95 % по данным заказчика»), без извлечения */
+function ruleDate(dateIso, rule) { return rule.dayUnit === 'cal' ? addDays(dateIso, rule.days) : addBusinessDays(dateIso, rule.days); }
+function ruleTerm(rule) { return rule.days + (rule.dayUnit === 'cal' ? ' к.д.' : ' р.д.'); }
+function ruleOutName(rule) { return rule.outputProductId ? productType(rule.outputProductId).name : 'любая'; }
+function rulesFor(cid, outId) { // по каждому металлу: есть правила именно для этого вида готовой продукции — берутся они, иначе общие
+  const all = contractRules(cid);
+  return all.filter(r => all.some(x => x.metal === r.metal && x.outputProductId && x.outputProductId === outId) ? r.outputProductId === outId : !r.outputProductId);
 }
+function prelimPlanMass(l, rule) { return r1((l[rule.metal + '_mass_our'] || 0) * rule.share / 100); }
 
 /* ---------- Лимиты ---------- */
 function activeLimit(assetId, metal) { return DB.limits.find(l => l.assetId === assetId && l.metal === metal && l.status === 'Действует') || null; }
@@ -950,8 +969,8 @@ function cutFilled(lotObj, cut) {
   return METALS.every(m => lotObj[m + '_mass_our'] <= 0 || (lotObj[m + '_conc_' + cut] != null && lotObj[m + '_mass_' + cut] != null && (cut === 'our' || lotObj[m + '_yield_' + cut] != null)));
 }
 function calcPlannedYield(lotObj) {
-  const cond = lotObj.condPlanId ? byId('conditions', lotObj.condPlanId) : null;
-  METALS.forEach(m => { lotObj[m + '_yield_plan'] = cond ? r1(lotObj[m + '_mass_our'] * cond[m + '_extr'] / 100) : null; });
+  const ex = lotObj.extrPlan || null;
+  METALS.forEach(m => { lotObj[m + '_yield_plan'] = ex ? r1(lotObj[m + '_mass_our'] * (ex[m] || 0) / 100) : null; });
 }
 /* v1.7: собственник — на партии. Отгрузка — физический документ; собственники отгрузки = собственники её партий */
 function shipAssets(sh) { return [...new Set(DB.lots.filter(l => l.shipmentId === sh.id && l.status !== 'Отмена отправки').map(l => l.assetId))]; }
@@ -1014,8 +1033,8 @@ function acceptShipment(sh, dateIso) {
     if (l.status === 'Отмена отправки') continue;
     const contract = findProcContract(l.assetId, sh.procId, sh.productId, dateIso);
     if (!contract) throw new Error(`Не найден действующий договор переработки: ${assetName(l.assetId)} × ${procName(sh.procId)} × ${productType(sh.productId).name} на ${fmtD(dateIso)} (партия ${l.id}). Приёмка заблокирована (А5).`);
-    const cond = pickCondition(contract.id, chemOf(l, 'our'));
-    if (!cond) throw new Error(`Для партии ${l.id} (Au ${l.Au_conc_our}%, Ag ${l.Ag_conc_our}%) нет подходящего условия в договоре ${contract.no}. Приёмка всей отгрузки заблокирована (А5) — добавьте условие в договор.`);
+    const cond = pickExtr(contract.id, chemOf(l, 'our'));
+    if (!cond) throw new Error(`Для партии ${l.id} (Au ${l.Au_conc_our}%, Ag ${l.Ag_conc_our}%) в таблице извлечения договора ${contract.no} нет строки по ${extrMissing(contract.id, chemOf(l, 'our')).join(', ')}. Приёмка всей отгрузки заблокирована (А5) — дополните таблицу извлечения в договоре.`);
     plan.push({ l, cond, contract });
   }
   if (!plan.length) throw new Error('В отгрузке нет действующих партий.');
@@ -1024,17 +1043,18 @@ function acceptShipment(sh, dateIso) {
   const procLoc = locOfProcessor(sh.procId);
   let shipEnd = null;
   plan.forEach(({ l, cond, contract }) => {
-    l.status = 'В переработке'; l.procContractId = contract.id; l.condPlanId = cond.id; l.docs = (l.docs || []).concat([`Акт приёмки ${l.id}.pdf`]);
+    l.status = 'В переработке'; l.procContractId = contract.id; l.extrPlan = cond; l.docs = (l.docs || []).concat([`Акт приёмки ${l.id}.pdf`]);
     calcPlannedYield(l);
     let lotEnd = null;
-    contractRules(contract.id).forEach(rule => {
+    const lotRules = rulesFor(contract.id, l.outputProductId);
+    lotRules.forEach(rule => {
       if (l[rule.metal + '_mass_our'] <= 0) return;
       const acc = findOrCreateAccount(l.assetId, procLoc.id, rule.metal, isVat(l.assetId, l.sourceId));
-      const planDate = addBusinessDays(dateIso, rule.days);
+      const planDate = ruleDate(dateIso, rule);
       const yieldPlan = l[rule.metal + '_yield_plan'];
       let planMass;
-      if (rule.type === 'prelim') planMass = r1(yieldPlan * rule.share / 100);
-      else { const prel = contractRules(contract.id).filter(r => r.metal === rule.metal && r.type === 'prelim'); planMass = r1(yieldPlan - sum(prel, r => r1(yieldPlan * r.share / 100))); }
+      if (rule.type === 'prelim') planMass = prelimPlanMass(l, rule);
+      else { const prel = lotRules.filter(r => r.metal === rule.metal && r.type === 'prelim'); planMass = r1(yieldPlan - sum(prel, r => prelimPlanMass(l, r))); }
       DB.accruals.push({ id: nextNo('НЧ', 4), lotId: l.id, shipmentId: sh.id, assetId: l.assetId, procId: sh.procId, sourceId: l.sourceId || ownSource(l.assetId).id, metal: rule.metal, type: rule.type, seq: rule.seq, ruleId: rule.id, accountId: acc.id, planDate, planMass, calcMass: null, factDate: null, factMass: null, status: 'Планируется', comment: '' });
       if (rule.type === 'final') lotEnd = lotEnd ? maxDate(lotEnd, planDate) : planDate;
     });
@@ -1117,9 +1137,6 @@ function confirmFinal(l, source, dateIso, userId) {
   });
   l.finalSource = source; l.finalConfirmed = true; l.confirmedBy = userId || DB.currentUserId; l.confirmedAt = dateIso || DB.today;
   l.docs = (l.docs || []).concat(source === 'arb' ? [`Расчёт АЗ по сырью ${l.id}.pdf`, `Заключение арбитража ${l.id}.pdf`] : [`Расчёт АЗ по сырью ${l.id}.pdf`, `УПД за переработку ${l.id}.pdf`]);
-  const condF = pickCondition(l.procContractId, chemOf(l, 'final'));
-  l.condFinalId = condF ? condF.id : null;
-  l.processingCost = condF ? r2(sum(METALS, m => (l[m + '_yield_final'] || 0) * condF[m + '_tariff'])) : null;
   const accs = DB.accruals.filter(a => a.lotId === l.id);
   METALS.forEach(m => {
     const fin = accs.find(a => a.metal === m && a.type === 'final');
@@ -1128,13 +1145,13 @@ function confirmFinal(l, source, dateIso, userId) {
     fin.calcMass = r1(l[m + '_yield_final'] - sum(prel, a => a.status === 'Исполнено' ? a.factMass : a.planMass));
     if (fin.status === 'Планируется' && fin.planDate <= DB.today) executeAccrual(fin, fin.planDate);
   });
-  logEvent('lot', l.id, `Итоговые показатели подтверждены (источник: ${sourceName(source)})${condF ? ', условие ' + condF.name : ', условие не найдено'}`);
+  logEvent('lot', l.id, `Итоговые показатели подтверждены (источник: ${sourceName(source)})`);
 }
 function unconfirmFinal(l) {
   const accs = DB.accruals.filter(a => a.lotId === l.id && a.type === 'final');
   if (accs.some(a => a.status === 'Исполнено')) throw new Error('Финальные начисления уже исполнены. Снять подтверждение может только администратор, предварительно вернув их в «Планируется».');
   METALS.forEach(m => { l[m + '_conc_final'] = null; l[m + '_mass_final'] = null; l[m + '_yield_final'] = null; });
-  l.finalConfirmed = false; l.finalSource = null; l.confirmedBy = null; l.confirmedAt = null; l.condFinalId = null; l.processingCost = null;
+  l.finalConfirmed = false; l.finalSource = null; l.confirmedBy = null; l.confirmedAt = null;
   accs.forEach(a => a.calcMass = null);
   logEvent('lot', l.id, 'Подтверждение итоговых показателей снято');
 }
@@ -1170,21 +1187,21 @@ function forecastAccruals(filter) {
     const procLoc = locOfProcessor(sh.procId); if (!procLoc) return;
     DB.lots.filter(l => l.shipmentId === sh.id && l.status !== 'Отмена отправки').forEach(l => {
       const contract = findProcContract(l.assetId, sh.procId, sh.productId, acc0); if (!contract) return;
-      const cond = pickCondition(contract.id, chemOf(l, 'our')); if (!cond) return;
-      const rules = contractRules(contract.id);
+      const cond = pickExtr(contract.id, chemOf(l, 'our')); if (!cond) return;
+      const rules = rulesFor(contract.id, l.outputProductId);
       rules.forEach(rule => {
         const mass = l[rule.metal + '_mass_our']; if (!(mass > 0)) return;
-        const yieldPlan = r1(mass * cond[rule.metal + '_extr'] / 100);
+        const yieldPlan = r1(mass * (cond[rule.metal] || 0) / 100);
         const prel = rules.filter(r => r.metal === rule.metal && r.type === 'prelim');
-        const planMass = rule.type === 'prelim' ? r1(yieldPlan * rule.share / 100) : r1(yieldPlan - sum(prel, r => r1(yieldPlan * r.share / 100)));
+        const planMass = rule.type === 'prelim' ? prelimPlanMass(l, rule) : r1(yieldPlan - sum(prel, r => prelimPlanMass(l, r)));
         const acc = findAccountByLoc(l.assetId, procLoc.id, rule.metal, isVat(l.assetId, l.sourceId));
-        out.push({ id: `ПРОГ ${l.id} ${rule.metal}${rule.type === 'prelim' ? '-' + rule.seq : '-ф'}`, forecast: true, lotId: l.id, shipmentId: sh.id, assetId: l.assetId, procId: sh.procId, locId: procLoc.id, sourceId: l.sourceId || ownSource(l.assetId).id, metal: rule.metal, type: rule.type, seq: rule.seq, accountId: acc ? acc.id : null, planDate: addBusinessDays(acc0, rule.days), planMass, calcMass: null, factDate: null, factMass: null, status: 'Прогноз', acceptDate: acc0, shipStatus: sh.status });
+        out.push({ id: `ПРОГ ${l.id} ${rule.metal}${rule.type === 'prelim' ? '-' + rule.seq : '-ф'}`, forecast: true, lotId: l.id, shipmentId: sh.id, assetId: l.assetId, procId: sh.procId, locId: procLoc.id, sourceId: l.sourceId || ownSource(l.assetId).id, metal: rule.metal, type: rule.type, seq: rule.seq, accountId: acc ? acc.id : null, planDate: ruleDate(acc0, rule), planMass, calcMass: null, factDate: null, factMass: null, status: 'Прогноз', acceptDate: acc0, shipStatus: sh.status });
       });
     });
   });
   return out;
 }
-function forecastForAccount(acc) { return forecastAccruals(sh => acc.type === 'processor' && locOfProcessor(sh.procId) && locOfProcessor(sh.procId).id === acc.locId).filter(f => f.metal === acc.metal && f.assetId === acc.assetId); }
+function forecastForAccount(acc) { return forecastAccruals(sh => acc.type === 'processor' && locOfProcessor(sh.procId) && locOfProcessor(sh.procId).id === acc.locId).filter(f => f.metal === acc.metal && f.assetId === acc.assetId && isVat(f.assetId, f.sourceId) === !!acc.vat); }   // v1.9.4: прогноз — только на счёт своей НДС-категории
 /* План по датам для счёта: остаток на начало периода, затем факт/план/прогноз по датам с нарастающим остатком */
 function accountPlanRows(acc, from, to) {
   const rows = [];
@@ -1208,12 +1225,12 @@ function addLot(sh, chem) {
   { const from = locById(sh.fromLocId); if (from.type === 'processor') { METALS.forEach(m => { const mass = chem[m + '_mass'] != null ? chem[m + '_mass'] : r1((chem.ligMass || 0) * (chem[m + '_conc'] || 0) / 100); if (mass > 0) { const acc = findAccountByLoc(assetId, sh.fromLocId, m, isVat(assetId, chem.sourceId)); const avail = acc ? acc.balance : 0; if (mass > avail + 0.05) throw new Error(`${m}: по нашей химии в партии ${fmtKg(mass)}, а на счёте ${assetName(assetId)} × ${from.name} только ${fmtKg(avail)}. С промежуточного переработчика нельзя отправить больше, чем начислено (А4).`); } }); } }
   const n = DB.lots.filter(l => l.shipmentId === sh.id).length + 1;
   const specNo = chem.specNo || `СП-${sh.id.replace('ОТ-', '')}-${specsOf(sh.id).length + 1}`;
-  const l = { id: sh.id + '/' + n, shipmentId: sh.id, assetId, groupId: asset(assetId).groupId, sourceId: resolveSource(assetId, chem.sourceId), status: sh.status === 'Отмена отправки' ? 'Отмена отправки' : sh.status, outputProductId: sh.outputProductId, ligMass: chem.ligMass, procContractId: null, condPlanId: null, condFinalId: null, finalConfirmed: false, finalSource: null, arbitrationRequired: false, processingCost: null, endPlan: null, endFact: null, specNo, specOur: chem.specOur || `Спецификация ${specNo}.pdf`, shareAu: chem.shareAu != null ? chem.shareAu : 100, shareAg: chem.shareAg != null ? chem.shareAg : 100, docs: [] };
+  const l = { id: sh.id + '/' + n, shipmentId: sh.id, assetId, groupId: asset(assetId).groupId, sourceId: resolveSource(assetId, chem.sourceId), status: sh.status === 'Отмена отправки' ? 'Отмена отправки' : sh.status, outputProductId: sh.outputProductId, ligMass: chem.ligMass, procContractId: null, extrPlan: null, finalConfirmed: false, finalSource: null, arbitrationRequired: false, endPlan: null, endFact: null, specNo, specOur: chem.specOur || `Спецификация ${specNo}.pdf`, shareAu: chem.shareAu != null ? chem.shareAu : 100, shareAg: chem.shareAg != null ? chem.shareAg : 100, docs: [] };
   if (!sh.groupId) sh.groupId = l.groupId;
   METALS.forEach(m => { l[m + '_conc_our'] = chem[m + '_conc']; l[m + '_mass_our'] = r1(chem[m + '_mass'] != null ? chem[m + '_mass'] : chem.ligMass * chem[m + '_conc'] / 100); ['proc', 'arb', 'final'].forEach(c => { l[m + '_conc_' + c] = null; l[m + '_mass_' + c] = null; l[m + '_yield_' + c] = null; }); l[m + '_yield_plan'] = null; });
-  // плановое условие — по договору, действующему на дату создания партии
-  const c = findProcContract(assetId, sh.procId, sh.productId, sh.acceptFact || sh.sentFact || DB.today);
-  if (c) { const cond = pickCondition(c.id, chemOf(l, 'our')); l.condPlanId = cond ? cond.id : null; if (isAccepted(sh)) l.procContractId = c.id; }
+  // плановое извлечение — по договору, действующему на дату приёмки (факт или ожидаемая)
+  const c = findProcContract(assetId, sh.procId, sh.productId, lotContractDate(sh));
+  if (c) { l.extrPlan = pickExtr(c.id, chemOf(l, 'our')); if (isAccepted(sh)) l.procContractId = c.id; }
   calcPlannedYield(l);
   DB.lots.push(l);
   postLot(l);
@@ -1252,7 +1269,7 @@ function cancelShipment(sh, reason) {
 function updateLotChem(l, chem, reason) { // процесс «Изменить» (А38) для нашей химии
   if (chem.ligMass != null) l.ligMass = chem.ligMass;
   METALS.forEach(m => { if (chem[m + '_conc'] != null) l[m + '_conc_our'] = chem[m + '_conc']; if (chem[m + '_mass'] != null) l[m + '_mass_our'] = chem[m + '_mass']; else if (chem[m + '_conc'] != null || chem.ligMass != null) l[m + '_mass_our'] = r1(l.ligMass * l[m + '_conc_our'] / 100); });
-  if (!ACCEPTED_STATUSES.includes(l.status)) { const c = findProcContract(l.assetId, shipment(l.shipmentId).procId, shipment(l.shipmentId).productId, shipment(l.shipmentId).sentFact); if (c) { const cond = pickCondition(c.id, chemOf(l, 'our')); l.condPlanId = cond ? cond.id : null; } }
+  { const sh0 = shipment(l.shipmentId); const c = ACCEPTED_STATUSES.includes(l.status) && l.procContractId ? procContract(l.procContractId) : findProcContract(l.assetId, sh0.procId, sh0.productId, lotContractDate(sh0)); if (c) { const ex = pickExtr(c.id, chemOf(l, 'our')); if (ex || !ACCEPTED_STATUSES.includes(l.status)) l.extrPlan = ex; } }   // строка извлечения перевыбирается по новой химии
   calcPlannedYield(l);
   checkArbitration(l);
   postLot(l);
@@ -1335,10 +1352,7 @@ function postSalesContract(c, opts = {}) { // А12
       c.limitId = lim ? lim.id : null;
       if (!lim) warnings.push(`У ${assetName(c.assetId)} нет действующего лимита по ${d.metal}: ссылка на лимит пуста, операция попадёт в сверку.`);
       else { const own = DB.salesContracts.includes(c) ? 0 : contractLig(c); if (limitRemaining(lim) - own < 0) warnings.push(`Лимит ${lim.name} превышен: остаток после контракта ${fmtKg(r1(limitRemaining(lim) - own))}. Завод может не выдать металл; операция не блокируется (8.1.11).`); }
-      const pc = DB.procContracts.filter(x => x.assetId === c.assetId && x.procId === loc.ownerProc && x.status === 'Действует' && x.dateFrom <= c.date && x.dateTo >= c.date && x.volumeAu != null);
-      c.procContractId = pc.length ? pc[0].id : null;
-      if (!pc.length) warnings.push(`Нет действующего договора переработки с ${procName(loc.ownerProc)} на дату контракта — объём договора не контролируется.`);
-      else { const v = pc[0]['volume' + d.metal]; const used = contractVolumeUsed(pc[0].id, d.metal) + (DB.salesContracts.includes(c) ? 0 : c.mass); if (v != null && used > v) warnings.push(`Объём договора ${pc[0].no} по ${d.metal} превышен: израсходовано ${fmtKg(used)} из ${fmtKg(v)}.`); }
+      c.procContractId = null;   // v1.9.4: объём договора переработки не контролируется
     } else { c.limitId = null; c.procContractId = null; }
     if (d.combinedBar) { // сборный слиток: все доли на одном АЗ, покупатель — банк
       const others = dealContracts(d.id).filter(x => x.id !== c.id);
@@ -1473,8 +1487,7 @@ function postTransfer(t) {
       if (from.type === 'processor' && isRefinery(from.ownerProc)) {
         const lim = activeLimit(t.assetId, m); t[m + '_limitId'] = lim ? lim.id : null;
         if (!lim) warnings.push(`Нет действующего лимита ${assetName(t.assetId)} по ${m}.`);
-        const pc = DB.procContracts.find(x => x.assetId === t.assetId && x.procId === from.ownerProc && x.status === 'Действует' && x.dateFrom <= t.date && x.dateTo >= t.date);
-        t[m + '_procContractId'] = pc ? pc.id : null;
+        t[m + '_procContractId'] = null;
       } else { t[m + '_limitId'] = null; t[m + '_procContractId'] = null; }
     });
   }
@@ -1506,10 +1519,24 @@ function replanAccruals(l) {
   METALS.forEach(m => {
     const yieldPlan = l[m + '_yield_plan']; if (yieldPlan == null) return;
     const mine = accs.filter(a => a.metal === m); const prelAll = DB.accruals.filter(a => a.lotId === l.id && a.metal === m && a.type === 'prelim' && a.status !== 'Отменено');
-    mine.forEach(a => { const rule = DB.rules.find(r => r.id === a.ruleId); if (!rule) return; if (a.type === 'prelim') a.planMass = r1(yieldPlan * rule.share / 100); });
+    mine.forEach(a => { const rule = DB.rules.find(r => r.id === a.ruleId); if (!rule) return; if (a.type === 'prelim') a.planMass = prelimPlanMass(l, rule); });
     mine.filter(a => a.type === 'final').forEach(a => { if (l.finalConfirmed) return; a.planMass = r1(yieldPlan - sum(prelAll, p => p.status === 'Исполнено' ? p.factMass : p.planMass)); });
   });
-  logEvent('lot', l.id, 'Плановые массы неисполненных начислений пересчитаны по новой химии');
+  if (!replanAccruals.quiet) logEvent('lot', l.id, 'Плановые массы неисполненных начислений пересчитаны по новой химии');
+}
+/* v1.9.3: вид готовой продукции партии (аффинированный металл / сплав золотой) — до приёмки; от него зависит, какие правила начисления сработают */
+function setLotOutput(l, outId) {
+  if (!['Планируется', 'Отправлена', 'Прибыла'].includes(l.status)) throw new Error('Вид готовой продукции меняется только до приёмки в переработку: после приёмки начисления уже созданы по правилам договора.');
+  const before = l.outputProductId; if (before === outId) return;
+  l.outputProductId = outId;
+  logEvent('lot', l.id, `Вид готовой продукции: ${productType(before).name} → ${productType(outId).name}`);
+}
+function copyProcContract(c) {
+  const nc = createProcContract({ no: c.no + ' (копия)', signed: DB.today, assetId: c.assetId, procId: c.procId, productId: c.productId, dateFrom: c.dateFrom, dateTo: c.dateTo, acceptLagDays: c.acceptLagDays, file: c.file, comment: 'Копия договора ' + c.no });
+  contractConditions(c.id).forEach(cd => { const { id, contractId, ...rest } = cd; DB.conditions.push({ id: nextNo('УП', 3), contractId: nc.id, ...rest }); });
+  contractRules(c.id).forEach(r => { const { id, contractId, ...rest } = r; DB.rules.push({ id: nextNo('ПН', 3), contractId: nc.id, ...rest }); });
+  logEvent('procContract', nc.id, 'Создан копированием договора ' + c.no);
+  return nc;
 }
 
 /* ---------- Корректировки ---------- */
@@ -1596,14 +1623,14 @@ function changeShipment(sh, data, reason) { // ключевые поля (А38) 
   }
   const contract = Object.keys(contracts).length ? true : null;
   DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => {
-    l.outputProductId = sh.outputProductId;
-    const c = contracts[l.id]; if (c) { l.procContractId = c.id; const cond = pickCondition(c.id, chemOf(l, 'our')); l.condPlanId = cond ? cond.id : null; calcPlannedYield(l); }
+    if (before.procId !== sh.procId) l.outputProductId = sh.outputProductId;
+    const c = contracts[l.id]; if (c) { l.procContractId = c.id; l.extrPlan = pickExtr(c.id, chemOf(l, 'our')); calcPlannedYield(l); }
     postLot(l);
   });
   const moved = {};                                 // старый счёт → новый, для ленты счетов
   DB.accruals.filter(a => a.shipmentId === sh.id).forEach(a => {
     a.assetId = lot(a.lotId).assetId; a.procId = sh.procId;
-    if (keyChanged && isAccepted(sh)) { const acc = findOrCreateAccount(a.assetId, locOfProcessor(sh.procId).id, a.metal); if (acc.id !== a.accountId) { const from = a.accountId; a.accountId = acc.id; (moved[from + '|' + acc.id] = moved[from + '|' + acc.id] || []).push(a); logEvent('accrual', a.id, `Перенацелено со счёта ${accountName(account(from))} на ${accountName(acc)} по изменению отгрузки ${sh.id}: ${reason}`); } postAccrual(a); }
+    if (keyChanged && isAccepted(sh)) { const acc = findOrCreateAccount(a.assetId, locOfProcessor(sh.procId).id, a.metal, isVat(a.assetId, lot(a.lotId).sourceId)); if (acc.id !== a.accountId) { const from = a.accountId; a.accountId = acc.id; (moved[from + '|' + acc.id] = moved[from + '|' + acc.id] || []).push(a); logEvent('accrual', a.id, `Перенацелено со счёта ${accountName(account(from))} на ${accountName(acc)} по изменению отгрузки ${sh.id}: ${reason}`); } postAccrual(a); }
   });
   if (contract) DB.lots.filter(l => l.shipmentId === sh.id).forEach(replanAccruals);
   recalcAllAccounts();
@@ -1626,7 +1653,7 @@ function changeAccrualFact(a, factDate, factMass, reason) {
 }
 function createAccrualManual(l, data) { // MVP-1: начисление заводит сотрудник
   const sh = shipment(l.shipmentId);
-  const acc = findOrCreateAccount(l.assetId, locOfProcessor(sh.procId).id, data.metal);
+  const acc = findOrCreateAccount(l.assetId, locOfProcessor(sh.procId).id, data.metal, isVat(l.assetId, l.sourceId));   // v1.9.4: счёт НДС-категории партии
   const a = { id: nextNo('НЧ', 4), lotId: l.id, shipmentId: sh.id, assetId: l.assetId, sourceId: l.sourceId, procId: sh.procId, metal: data.metal, type: data.type, seq: data.seq || 1, ruleId: null, accountId: acc.id, planDate: data.planDate, planMass: r1(data.planMass), calcMass: null, factDate: null, factMass: null, status: 'Планируется', comment: data.comment || '' };
   DB.accruals.push(a);
   logEvent('accrual', a.id, 'Создано вручную'); logEvent('lot', l.id, 'Добавлено начисление ' + a.id);
@@ -1656,17 +1683,24 @@ function checkContractRules(cid) { // А26
   const rules = contractRules(cid), conds = contractConditions(cid), errs = [];
   const metals = productType(procContract(cid).productId).metals;
   metals.forEach(m => {
-    const fin = rules.filter(r => r.metal === m && r.type === 'final'), pre = rules.filter(r => r.metal === m && r.type === 'prelim');
-    if (fin.length !== 1) errs.push(`${m}: должно быть ровно одно финальное правило (сейчас ${fin.length})`);
-    if (sum(pre, r => r.share) >= 100) errs.push(`${m}: сумма долей предварительных правил ${sum(pre, r => r.share)} % — должна быть меньше 100 %`);
-    if (fin.length && pre.some(r => r.days > fin[0].days)) errs.push(`${m}: срок финального начисления меньше срока предварительного`);
+    const outs = [null, ...new Set(rules.filter(r => r.metal === m && r.outputProductId).map(r => r.outputProductId))];   // общие правила + наборы по видам готовой продукции
+    outs.forEach(o => {
+      const set = rules.filter(r => r.metal === m && (r.outputProductId || null) === o), tag = o ? `${m} (${productType(o).name})` : m;
+      const fin = set.filter(r => r.type === 'final'), pre = set.filter(r => r.type === 'prelim');
+      if (fin.length !== 1) errs.push(`${tag}: должно быть ровно одно финальное правило (сейчас ${fin.length})`);
+      if (sum(pre, r => r.share) >= 100) errs.push(`${tag}: сумма долей предварительных правил ${sum(pre, r => r.share)} % — должна быть меньше 100 %`);
+      if (fin.length && pre.some(r => (r.dayUnit || 'work') === (fin[0].dayUnit || 'work') && r.days > fin[0].days)) errs.push(`${tag}: срок финального начисления меньше срока предварительного`);
+    });
   });
-  for (let i = 0; i < conds.length; i++) for (let j = i + 1; j < conds.length; j++) { const a = conds[i], b = conds[j]; const ov = METALS.every(m => a[m + '_from'] <= b[m + '_to'] && b[m + '_from'] <= a[m + '_to']); if (ov) errs.push(`Условия «${a.name}» и «${b.name}» пересекаются по диапазонам`); }
-  if (!conds.length) errs.push('Нет ни одного условия переработки');
+  metals.forEach(m => {
+    const rows = conds.filter(c => c.metal === m);
+    if (!rows.length) errs.push(`${m}: в таблице извлечения нет ни одной строки`);
+    for (let i = 0; i < rows.length; i++) for (let j = i + 1; j < rows.length; j++) if (rows[i].from <= rows[j].to && rows[j].from <= rows[i].to) errs.push(`${m}: строки извлечения ${rows[i].from}–${rows[i].to} % и ${rows[j].from}–${rows[j].to} % пересекаются`);
+  });
   return errs;
 }
 function createProcContract(data) {
-  const c = { id: nextNo('ДП', 3), status: 'Проект', comment: '', file: 'Договор переработки.pdf', volumeAu: null, volumeAg: null, ...data };
+  const c = { id: nextNo('ДП', 3), status: 'Проект', comment: '', file: 'Договор переработки.pdf', ...data };
   c.groupId = asset(c.assetId).groupId;
   DB.procContracts.push(c); return c;
 }
@@ -1679,16 +1713,21 @@ function activateProcContract(c) { // А25 + А26
   c.status = 'Действует';
 }
 function addCondition(c, data) {
-  const cond = { id: nextNo('УП', 3), contractId: c.id, order: contractConditions(c.id).length + 1, ...data };
-  const clash = contractConditions(c.id).find(x => METALS.every(m => x[m + '_from'] <= cond[m + '_to'] && cond[m + '_from'] <= x[m + '_to']));
-  if (clash) throw new Error(`Диапазон пересекается с условием «${clash.name}» (А26). Новое условие допустимо только на ранее не охваченный диапазон.`);
+  const cond = { id: nextNo('УП', 3), contractId: c.id, ...data };
+  checkExtrRow(c, cond);
   DB.conditions.push(cond); return cond;
+}
+function checkExtrRow(c, row, selfId) {
+  if (!(row.from <= row.to)) throw new Error('Содержание «от» больше, чем «до».');
+  if (!(row.extr > 0 && row.extr <= 100)) throw new Error('Извлечение — от 0 до 100 %.');
+  const clash = contractConditions(c.id).find(x => x.id !== selfId && x.metal === row.metal && x.from <= row.to && row.from <= x.to);
+  if (clash) throw new Error(`${row.metal}: диапазон пересекается со строкой ${clash.from}–${clash.to} % (А26). Диапазоны одного металла не пересекаются.`);
 }
 function addRule(c, data) {
   if (c.status === 'Действует') throw new Error('В действующем договоре правила начисления не меняются: изменение — новый договор (5.5).');
   const r = { id: nextNo('ПН', 3), contractId: c.id, ...data }; DB.rules.push(r); return r;
 }
-function deleteCondition(cond) { if (DB.lots.some(l => l.condPlanId === cond.id || l.condFinalId === cond.id)) throw new Error('На условие ссылаются партии — удалить нельзя.'); DB.conditions = DB.conditions.filter(x => x.id !== cond.id); }
+function deleteCondition(cond) { DB.conditions = DB.conditions.filter(x => x.id !== cond.id); }   // партии хранят сам процент извлечения, поэтому строку можно убрать
 function deleteRule(r) { if (DB.accruals.some(a => a.ruleId === r.id)) throw new Error('На правило ссылаются начисления — удалить нельзя.'); DB.rules = DB.rules.filter(x => x.id !== r.id); }
 
 /* ---------- удаление (только администратор, только отменённые документы — 3.3.7) ---------- */
@@ -1769,7 +1808,7 @@ function emptyDB() {
     today: DEMO_TODAY, nowStamp: DEMO_TODAY + 'T09:00', currentUserId: 'U1',
     groups: [], assets: [], processors: [], carriers: [], locations: [], metals: [], productTypes: [], clients: [], users: [],
     deliveryTerms: [], arbThresholds: [], calendar: [], sources: [], schemaV: 19, params: { payTolerance: 100 },
-    procContracts: [], conditions: [], rules: [],
+    procContracts: [], conditions: [], rules: [], m193: true, m194: true,
     shipments: [], lots: [], accruals: [],
     deals: [], salesContracts: [], payments: [],
     accounts: [], transactions: [], transfers: [], limits: [], limitAdjustments: [],
@@ -1841,6 +1880,7 @@ function buildDemo() {
     { id: 'PT-CEM', name: 'Цементат', stage: 'полуфабрикат', metals: ['Au', 'Ag'] },
     { id: 'PT-CONC', name: 'Концентрат', stage: 'полуфабрикат', metals: ['Au', 'Ag'], comment: 'возможны Cu, Zn и вредные примеси — не учитываются (3.1.8)' },
     { id: 'PT-REF', name: 'Аффинированный металл', stage: 'готовая продукция', metals: ['Au', 'Ag'] },
+    { id: 'PT-ALLOY', name: 'Сплав золотой', stage: 'готовая продукция', metals: ['Au', 'Ag'], comment: 'готовая продукция аффинажного завода вместо аффинированного металла; срок начисления может отличаться (v1.9.3)' },
   ];
   DB.clients = [
     { id: 'CL1', name: 'АО «Банк Меридиан»', type: 'банк РФ', details: 'БИК 040000001' },
@@ -1874,32 +1914,25 @@ function buildDemo() {
   const RULES = {
     // типовые правила аффинажных заводов (со слов заказчика, в ТЗ числа не зафиксированы — там только пример 80/5+10):
     // Au 95 % через 5 р.д. + финал (остальные 5 %) через 10 р.д.; Ag — одним финальным начислением через 20 р.д.
-    A: [['Au', 'prelim', 1, 5, 95], ['Au', 'final', 1, 10, null], ['Ag', 'final', 1, 20, null]],
+    A: [['Au', 'prelim', 1, 5, 95], ['Au', 'final', 1, 10, null], ['Ag', 'final', 1, 20, null], ['Au', 'prelim', 1, 7, 95, 'work', 'PT-ALLOY'], ['Au', 'final', 1, 10, null, 'work', 'PT-ALLOY']],   // + особые сроки для сплава золотого (v1.9.3)
     B: [['Au', 'prelim', 1, 5, 95], ['Au', 'final', 1, 10, null], ['Ag', 'final', 1, 20, null]],
     C: [['Au', 'prelim', 1, 7, 70], ['Au', 'final', 1, 14, null], ['Ag', 'prelim', 1, 7, 60], ['Ag', 'final', 1, 14, null]],
     D: [['Au', 'prelim', 1, 5, 95], ['Au', 'final', 1, 10, null], ['Ag', 'final', 1, 20, null]],                       // то же, что A/B
     E: [['Au', 'prelim', 1, 12, 80], ['Au', 'final', 1, 16, null], ['Ag', 'final', 1, 20, null]],                      // «Купол»: Au 80/12 + 20/16
-    F: [['Au', 'prelim', 1, 10, 50], ['Au', 'final', 1, 25, null], ['Ag', 'prelim', 1, 10, 50], ['Ag', 'final', 1, 25, null]], // концентрат
+    F: [['Au', 'prelim', 1, 14, 50, 'cal'], ['Au', 'final', 1, 35, null, 'cal'], ['Ag', 'prelim', 1, 14, 50, 'cal'], ['Ag', 'final', 1, 35, null, 'cal']], // концентрат: сроки в календарных днях (v1.9.3)
   };
-  /* условия доре — тарифная сетка по содержанию Au (как в to-be ПМ «Условия переработка»: диапазон по нижней границе Au), по Ag без ограничений → любая химия попадает ровно в одну категорию */
-  const COND_DORE = [
-    { name: 'Категория 1', order: 1, Au_from: 60, Au_to: 100, Ag_from: 0, Ag_to: 100, Au_extr: 99.50, Ag_extr: 97.00, Au_tariff: 18.00, Ag_tariff: 1.20 },
-    { name: 'Категория 2', order: 2, Au_from: 30, Au_to: 59.99, Ag_from: 0, Ag_to: 100, Au_extr: 99.20, Ag_extr: 96.00, Au_tariff: 21.00, Ag_tariff: 1.40 },
-    { name: 'Категория 3 (серебристое доре)', order: 3, Au_from: 5, Au_to: 29.99, Ag_from: 0, Ag_to: 100, Au_extr: 99.00, Ag_extr: 97.50, Au_tariff: 24.00, Ag_tariff: 1.30 },
-    { name: 'Категория 4 (серебряно-золотой сплав)', order: 4, Au_from: 0, Au_to: 4.99, Ag_from: 0, Ag_to: 100, Au_extr: 98.50, Ag_extr: 98.00, Au_tariff: 28.00, Ag_tariff: 1.10 },
-  ];
+  /* таблицы извлечения (v1.9.4): по каждому металлу — содержание от, до, извлечение % */
+  const COND_DORE = [['Au', 60, 100, 99.50], ['Au', 30, 59.99, 99.20], ['Au', 5, 29.99, 99.00], ['Au', 0, 4.99, 98.50], ['Ag', 25.01, 100, 97.50], ['Ag', 0, 25, 96.00]];
   const COND_DORE_FULL = COND_DORE;
-  const COND_CEM = [
-    { name: 'Цементат золотой', order: 1, Au_from: 5, Au_to: 40, Ag_from: 20, Ag_to: 90, Au_extr: 98.00, Ag_extr: 95.00, Au_tariff: 25.00, Ag_tariff: 2.00 },
-    { name: 'Цементат серебряный', order: 2, Au_from: 0, Au_to: 4.99, Ag_from: 70, Ag_to: 95, Au_extr: 97.00, Ag_extr: 96.00, Au_tariff: 30.00, Ag_tariff: 1.80 },
-  ];
-  const COND_CONC = [{ name: 'Концентрат золотосодержащий', order: 1, Au_from: 0.1, Au_to: 10, Ag_from: 0, Ag_to: 30, Au_extr: 92.00, Ag_extr: 85.00, Au_tariff: 60.00, Ag_tariff: 4.00 }];
+  const COND_CEM = [['Au', 5, 40, 98.00], ['Au', 0, 4.99, 97.00], ['Ag', 70, 95, 96.00], ['Ag', 20, 69.99, 95.00]];
+  const COND_CONC = [['Au', 0.1, 10, 92.00], ['Ag', 0, 30, 85.00]];
   function mkContract(spec) {
     const c = { id: nextNo('ДП', 3), status: 'Действует', comment: '', file: 'Договор переработки.pdf', acceptLagDays: 2, ...spec };
     c.groupId = asset(c.assetId).groupId;
     DB.procContracts.push(c);
-    (spec.conds || COND_DORE).forEach(cd => DB.conditions.push({ id: nextNo('УП', 3), contractId: c.id, ...cd }));
-    RULES[spec.rules].forEach(r => DB.rules.push({ id: nextNo('ПН', 3), contractId: c.id, metal: r[0], type: r[1], seq: r[2], days: r[3], share: r[4] }));
+    delete c.conds; delete c.volumeAu; delete c.volumeAg;
+    (spec.conds || COND_DORE).forEach(r => DB.conditions.push({ id: nextNo('УП', 3), contractId: c.id, metal: r[0], from: r[1], to: r[2], extr: r[3] }));
+    RULES[spec.rules].forEach(r => DB.rules.push({ id: nextNo('ПН', 3), contractId: c.id, metal: r[0], type: r[1], seq: r[2], days: r[3], share: r[4], dayUnit: r[5] || 'work', outputProductId: r[6] || null }));
     return c;
   }
   const DP1 = mkContract({ no: 'ДП-ТГ/ПАЗ-2026', signed: MB('2025-12-10'), assetId: 'A1', procId: 'P1', productId: 'PT-DORE', dateFrom: MB('2026-01-01'), dateTo: MB('2026-12-31'), rules: 'A', volumeAu: 400000, volumeAg: 1500000 });
@@ -1948,8 +1981,8 @@ function buildDemo() {
   // L(lig, auC, agC, opts): opts.proc = {auC, agC, kAu, kAg}, opts.arb = {...}, opts.confirm = {source, date}
   const L = (lig, auC, agC, o = {}) => ({ lig, auC, agC, ...o });
   function procYield(l, lig, cut) { // выход по документам: масса по химии разреза × извлечение × поправка
-    const cond = byId('conditions', l.condPlanId); const out = {};
-    METALS.forEach(m => { const c = cut[m.toLowerCase() + 'C']; const k = cut['k' + m] != null ? cut['k' + m] : 1; out[m + '_conc'] = c; out[m + '_mass'] = r1(lig * c / 100); out[m + '_yield'] = r1(lig * c / 100 * (cond ? cond[m + '_extr'] : 99) / 100 * k); });
+    const ex = l.extrPlan; const out = {};
+    METALS.forEach(m => { const c = cut[m.toLowerCase() + 'C']; const k = cut['k' + m] != null ? cut['k' + m] : 1; out[m + '_conc'] = c; out[m + '_mass'] = r1(lig * c / 100); out[m + '_yield'] = r1(lig * c / 100 * (ex && ex[m] != null ? ex[m] : 99) / 100 * k); });
     return out;
   }
   function mkShipment(s) {
@@ -2207,7 +2240,7 @@ function buildClean() {
   ['shipments', 'lots', 'accruals', 'deals', 'salesContracts', 'payments', 'accounts', 'transactions', 'transfers', 'limitAdjustments', 'licenseApps', 'planRows', 'items', 'events', 'tasks', 'comments', 'reconciliations'].forEach(k => { DB[k] = []; });
   DB.limits.forEach(l => { l.appId = null; });
   ['ОТ', 'НЧ', 'СД', 'КП', 'ПЛ', 'АФС', 'ТР', 'ПМ', 'КЛ', 'АС', 'ЗД', 'КМ', 'ЗЛ', 'ПО', 'ТП'].forEach(p => { delete SEQ[p]; });
-  DB.mode = 'clean';
+  DB.mode = 'clean'; DB.m193 = true;
 }
 
 /* ============================================================
@@ -2227,7 +2260,35 @@ const isElma = () => UI.theme === 'elma';
 /* ---------- хранение ---------- */
 function persist() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ db: DB, seq: SEQ, saved: new Date().toISOString() })); } catch (e) { } try { if (typeof schedulePush === 'function') schedulePush(); } catch (e) { } }
 function restore() {
-  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; return true; } catch (e) { return false; }
+  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; migrate193(); migrate194(); return true; } catch (e) { return false; }
+}
+/* v1.9.3: данные, сохранённые версиями 1.9.0–1.9.2 — добавить «Сплав золотой» и пересчитать плановые предварительные начисления на новую базу (доля от массы по нашей химии) */
+function migrate193() {
+  if (DB.m193) return;
+  if (!DB.productTypes.some(p => p.id === 'PT-ALLOY')) DB.productTypes.push({ id: 'PT-ALLOY', name: 'Сплав золотой', stage: 'готовая продукция', metals: ['Au', 'Ag'], comment: 'готовая продукция аффинажного завода вместо аффинированного металла; срок начисления может отличаться (v1.9.3)' });
+  replanAccruals.quiet = true;
+  try { DB.lots.filter(l => l.status === 'В переработке').forEach(replanAccruals); } finally { replanAccruals.quiet = false; }
+  DB.m193 = true;
+}
+/* v1.9.4: данные прежних версий — «категории» превращаются в таблицу извлечения по металлам, тариф, стоимость переработки и объём договора убираются */
+function migrate194() {
+  if (DB.m194) return;
+  const old = DB.conditions.filter(c => c.metal == null), skipped = {};
+  DB.lots.forEach(l => { if (l.extrPlan === undefined) { const c = l.condPlanId && old.find(x => x.id === l.condPlanId); l.extrPlan = c ? { Au: c.Au_extr, Ag: c.Ag_extr } : null; } delete l.condPlanId; delete l.condFinalId; delete l.processingCost; });
+  if (old.length) {
+    const rows = [];
+    old.slice().sort((a, b) => (a.order || 0) - (b.order || 0)).forEach(c => METALS.forEach(m => {
+      const from = c[m + '_from'], to = c[m + '_to'], extr = c[m + '_extr']; if (from == null || to == null || extr == null) return;
+      const same = rows.find(r => r.contractId === c.contractId && r.metal === m && r.from <= to && from <= r.to);
+      if (same) { if (same.from !== from || same.to !== to || same.extr !== extr) (skipped[c.contractId] = skipped[c.contractId] || []).push(`${m} ${from}–${to} % → ${extr} % («${c.name}»)`); return; }
+      rows.push({ id: c.id + '-' + m, contractId: c.contractId, metal: m, from, to, extr });
+    }));
+    DB.conditions = DB.conditions.filter(c => c.metal != null).concat(rows);
+    Object.keys(skipped).forEach(cid => logEvent('procContract', cid, 'v1.9.4: условия преобразованы в таблицу извлечения по металлам. Не перенесены пересекающиеся диапазоны: ' + skipped[cid].join('; ') + '. Проверьте таблицу извлечения.'));
+  }
+  DB.procContracts.forEach(c => { delete c.volumeAu; delete c.volumeAg; });
+  DB.salesContracts.forEach(c => { c.procContractId = null; }); DB.transfers.forEach(t => METALS.forEach(m => { t[m + '_procContractId'] = null; }));
+  DB.m194 = true;
 }
 function resetDemo(mode) { try { localStorage.removeItem(STORAGE_KEY); } catch (e) { } if (mode === 'clean') buildClean(); else buildDemo(); UI.savedAt = null; persist(); toast(mode === 'clean' ? 'Чистая система: справочники, договоры переработки и лимиты заведены, документов нет. Начните с отгрузки.' : 'Данные восстановлены в исходное состояние', 'ok', 7000); if (REMOTE_ENABLED && REMOTE.url && REMOTE.auto) remotePush({ all: true }); go('#/overview'); }
 
@@ -2441,7 +2502,6 @@ const lotsOf = shId => DB.lots.filter(l => l.shipmentId === shId);
 const accrualsOfLot = lotId => DB.accruals.filter(a => a.lotId === lotId);
 const accrualsOfShip = shId => DB.accruals.filter(a => a.shipmentId === shId);
 const lotSumOur = (lots, m) => sum(lots, l => l[m + '_mass_our']);
-const condName = id => { const c = id && byId('conditions', id); return c ? c.name : null; };
 const isWaitingFinal = a => a.type === 'final' && a.status === 'Планируется' && a.planDate <= DB.today && !lot(a.lotId).finalConfirmed;
 
 /* ================= ОБЗОР ================= */
@@ -2574,7 +2634,7 @@ function lotCols(opts = {}) {
     { key: 'spec', label: 'Спецификация', render: r => `<span title="${esc(r.specOur || '')}">${esc(r.specNo || '—')}</span>${(r.shareAu != null && r.shareAu !== 100) || (r.shareAg != null && r.shareAg !== 100) ? ` <span class="muted small" title="доля собственника в спецификации">Au ${r2(r.shareAu)} % · Ag ${r2(r.shareAg)} %</span>` : ''}`, sortVal: r => r.specNo || '', cls: 'nowrap' },
     { key: 'asset', label: 'Собственник', render: r => esc(assetName(r.assetId)) + (asset(r.assetId) && asset(r.assetId).external ? ' <span class="badge amber small">внешний</span>' : ''), sortVal: r => assetName(r.assetId), cls: 'nowrap' },
     ...(opts.withOrigin ? [{ key: 'origin', label: 'Происхождение', render: r => originCell(r.assetId, r.sourceId), sortVal: r => originName(r.sourceId), cls: 'nowrap' }] : []),
-    { key: 'cond', label: 'Условие (план)', render: r => condName(r.condPlanId) ? esc(condName(r.condPlanId)) : '<span class="neg">не найдено</span>', sortVal: r => condName(r.condPlanId) },
+    { key: 'cond', label: 'Извлечение (план)', render: r => r.extrPlan ? esc(extrLabel(r.extrPlan)) : '<span class="neg">не найдено</span>', sortVal: r => r.extrPlan ? r.extrPlan.Au || r.extrPlan.Ag || 0 : -1 },
     { key: 'lig', label: 'Лиг. масса', num: true, sortVal: r => r.ligMass, render: r => fmtKg(r.ligMass), total: sumCol(r => r.ligMass) },
     { key: 'auc', label: 'Au, %', num: true, sortVal: r => r.Au_conc_our, render: r => fmtPct(r.Au_conc_our) },
     { key: 'aum', label: 'Au наша', num: true, sortVal: r => r.Au_mass_our, render: r => fmtKg(r.Au_mass_our), total: sumCol(r => r.Au_mass_our) },
@@ -2584,7 +2644,6 @@ function lotCols(opts = {}) {
     { key: 'agp', label: 'Ag план. выход', num: true, sortVal: r => r.Ag_yield_plan, render: r => fmtKg(r.Ag_yield_plan), total: sumCol(r => r.Ag_yield_plan || 0) },
     { key: 'auf', label: 'Au итог. выход', num: true, sortVal: r => r.Au_yield_final, render: r => r.finalConfirmed ? fmtKg(r.Au_yield_final) : '<span class="muted">—</span>', total: sumCol(r => r.Au_yield_final || 0) },
     { key: 'agf', label: 'Ag итог. выход', num: true, sortVal: r => r.Ag_yield_final, render: r => r.finalConfirmed ? fmtKg(r.Ag_yield_final) : '<span class="muted">—</span>', total: sumCol(r => r.Ag_yield_final || 0) },
-    { key: 'cost', label: 'Стоимость перераб.', num: true, sortVal: r => r.processingCost, render: r => r.processingCost != null ? fmtRub(r.processingCost) : '<span class="muted">—</span>', total: sumCol(r => r.processingCost || 0, fmtRub) },
     { key: 'conf', label: 'Итог. подтв.', render: r => r.finalConfirmed ? `<span class="chk">✓ ${sourceName(r.finalSource)}</span>` : '<span class="muted">нет</span>', sortVal: r => r.finalConfirmed ? 1 : 0 },
   ];
 }
@@ -2790,12 +2849,13 @@ function formAddSpec(sh) {
       const trs = own.map(o => {
         const au = o.gAu || 0, ag = o.gAg || 0;
         const l = o.lig || 0;
-        const c = findProcContract(o.assetId, sh.procId, sh.productId, sh.acceptFact || sh.sentFact || DB.today);
-        const cond = c ? pickCondition(c.id, { Au_conc: v.Au_conc, Ag_conc: v.Ag_conc }) : null;
+        const cDate = lotContractDate(sh);
+        const c = findProcContract(o.assetId, sh.procId, sh.productId, cDate);
+        const cond = c ? pickExtr(c.id, { Au_conc: v.Au_conc, Ag_conc: v.Ag_conc }) : null;
         const src = source(resolveSource(o.assetId, o.sourceId));
-        const hAu = cond ? r1(au * cond.Au_extr / 100) : null, hAg = cond ? r1(ag * cond.Ag_extr / 100) : null; hcAu += hAu || 0; hcAg += hAg || 0;
+        const hAu = cond ? r1(au * (cond.Au || 0) / 100) : null, hAg = cond ? r1(ag * (cond.Ag || 0) / 100) : null; hcAu += hAu || 0; hcAg += hAg || 0;
         const pct = g => l ? r2(g / l * 100) + ' %' : '—';
-        const contractCell = c ? `${esc(c.no)}<div class="muted small">${cond ? esc(cond.name.replace(/ \(.*\)$/, '')) : '<span class="warn">условие не найдено</span>'}</div>` : `<span class="neg" title="Приёмка будет заблокирована (А5)">нет договора</span>`;
+                const contractCell = c ? `<span title="договор, действующий на дату приёмки ${fmtD(cDate)}">${esc(c.no)}</span>${cond ? '' : `<div class="muted small"><span class="warn">в таблице извлечения нет строки по ${extrMissing(c.id, { Au_conc: v.Au_conc, Ag_conc: v.Ag_conc }).join(', ')}</span></div>`}` : `<span class="neg" title="Приёмка будет заблокирована (А5)">нет договора на ${fmtD(cDate)}</span>`;
         return `<tr><td><b>${esc(assetName(o.assetId))}</b>${src && src.id !== o.assetId ? `<div class="muted small">от: ${esc(src.name)} · с НДС</div>` : ''}</td><td class="num">${fmtKg(l)}</td><td class="num">${pct(au)}</td><td class="num">${pct(ag)}</td><td class="num"><b>${hAu != null ? fmtKg(hAu) : '—'}</b></td><td class="num"><b>${hAg != null ? fmtKg(hAg) : '—'}</b></td><td>${contractCell}</td></tr>`;
       }).join('');
       const warn = [dup ? `Спецификация ${esc(dup.specNo)} в этой отгрузке уже есть (партий: ${dup.lots.length}) — проверьте номер.` : '', dupRow ? 'Две строки с одним собственником и происхождением — объедините их.' : ''].filter(Boolean);
@@ -2843,28 +2903,28 @@ function formAccept(sh) {
   const lots = lotsOf(sh.id);
   openForm({
     title: `Приёмка в переработку: отгрузка ${sh.id}`, tag: stage('mvp2', 'А5'),
-    note: `<div class="note info">Приёмка заводом — начало переработки. Система фиксирует договор, действующий на дату приёмки, определяет условие каждой партии и создаёт начисления с плановыми датами (рабочие дни по производственному календарю от даты приёмки) и массами по нашей химии.</div>`,
+    note: `<div class="note info">Приёмка заводом — начало переработки. Система фиксирует договор, действующий на дату приёмки, определяет условие каждой партии и создаёт начисления с плановыми датами (срок правила — рабочие или календарные дни от даты приёмки; предварительное — доля от массы по нашей химии) и массами по нашей химии.</div>`,
     fields: [{ name: 'date', label: 'Фактическая дата приёмки', type: 'date', value: minDate(DB.today, sh.acceptPlan || DB.today), required: true, max: DB.today }],
     live: v => {
       if (!lots.length) return `<span class="neg">В отгрузке нет партий — переход будет заблокирован.</span>`;
       const plan = lots.map(l => ({ l, c: findProcContract(l.assetId, sh.procId, sh.productId, v.date) }));
       const missing = plan.filter(x => !x.c);
       if (missing.length) return `<span class="neg">Договор переработки на ${fmtD(v.date)} не найден: ${missing.map(x => esc(assetName(x.l.assetId)) + ' × ' + esc(procName(sh.procId))).filter((x, i, a) => a.indexOf(x) === i).join('; ')} — переход будет заблокирован (А5).</span>`;
-      const byC = {}; plan.forEach(x => { (byC[x.c.id] = byC[x.c.id] || { c: x.c, lots: [] }).lots.push(x.l); });
+      const byC = {}; plan.forEach(x => { const k = x.c.id + '|' + x.l.outputProductId; (byC[k] = byC[k] || { c: x.c, lots: [] }).lots.push(x.l); });
       let out = ''; let totalAcc = 0;
       Object.values(byC).forEach(({ c, lots: ls }) => {
-        out += `<div class="lr"><span>Договор · ${esc([...new Set(ls.map(l => assetName(l.assetId)))].join(', '))}</span><b>${esc(c.no)}</b></div>`;
-        ls.forEach(l => { const cond = pickCondition(c.id, chemOf(l, 'our')); out += `<div class="lr"><span>${esc(l.id)} · ${esc(l.specNo || '')}: Au ${l.Au_conc_our} %, Ag ${l.Ag_conc_our} %</span><b>${cond ? esc(cond.name) : '<span class="neg">условие не найдено</span>'}</b></div>`; });
-        const rules = contractRules(c.id); totalAcc += ls.length * rules.length;
-        const okLots = ls.filter(l => pickCondition(c.id, chemOf(l, 'our')));
+        out += `<div class="lr"><span>Договор · ${esc([...new Set(ls.map(l => assetName(l.assetId)))].join(', '))}${contractRules(c.id).some(r => r.outputProductId) ? ' · ' + esc(productType(ls[0].outputProductId).name) : ''}</span><b>${esc(c.no)}</b></div>`;
+        ls.forEach(l => { const cond = pickExtr(c.id, chemOf(l, 'our')); out += `<div class="lr"><span>${esc(l.id)} · ${esc(l.specNo || '')}: Au ${l.Au_conc_our} %, Ag ${l.Ag_conc_our} %</span><b>${cond ? 'извлечение ' + esc(extrLabel(cond)) : '<span class="neg">нет строки извлечения</span>'}</b></div>`; });
+        const rules = rulesFor(c.id, ls[0].outputProductId); totalAcc += ls.length * rules.length;
+        const okLots = ls.filter(l => pickExtr(c.id, chemOf(l, 'our')));
         out += `<div class="rule-grid">${METALS.map(m => {
           const rs = rules.filter(r => r.metal === m).sort((x, y) => (x.type === 'final') - (y.type === 'final') || x.seq - y.seq);
-          const total = sum(okLots, l => { const cond = pickCondition(c.id, chemOf(l, 'our')); return r1(l[m + '_mass_our'] * cond[m + '_extr'] / 100); });
-          let prelim = 0;
-          return `<div class="rg-metal">${m}</div>` + rs.map(r => { const mass = r.type === 'prelim' ? r1(total * r.share / 100) : r1(total - prelim); if (r.type === 'prelim') prelim += mass; return `<div class="rg-step"><span class="rg-what">${r.type === 'prelim' ? r.share + ' %' : 'финал'}</span><span class="rg-when">${fmtD(addBusinessDays(v.date, r.days))}<i>${r.days} р.д.</i></span><span class="rg-mass">${fmtKg(mass)}</span></div>`; }).join('<div class="rg-arrow">→</div>');
+          const total = sum(okLots, l => { const cond = pickExtr(c.id, chemOf(l, 'our')); return r1(l[m + '_mass_our'] * (cond[m] || 0) / 100); });
+          let prelim = 0; const massOur = sum(okLots, l => l[m + '_mass_our'] || 0);
+          return `<div class="rg-metal">${m}</div>` + rs.map(r => { const mass = r.type === 'prelim' ? r1(massOur * r.share / 100) : r1(total - prelim); if (r.type === 'prelim') prelim += mass; return `<div class="rg-step"><span class="rg-what">${r.type === 'prelim' ? r.share + ' %' : 'финал'}</span><span class="rg-when">${fmtD(ruleDate(v.date, r))}<i>${ruleTerm(r)}</i></span><span class="rg-mass">${fmtKg(mass)}</span></div>`; }).join('<div class="rg-arrow">→</div>');
         }).join('')}</div>`;
       });
-      out += `<div class="lr"><span>Будет создано начислений</span><b>${totalAcc} <span class="muted" style="font-weight:400">· ${lots.length} ${lots.length === 1 ? 'партия' : lots.length < 5 ? 'партии' : 'партий'}, договоров: ${Object.keys(byC).length}</span></b></div>`;
+      out += `<div class="lr"><span>Будет создано начислений</span><b>${totalAcc} <span class="muted" style="font-weight:400">· ${lots.length} ${lots.length === 1 ? 'партия' : lots.length < 5 ? 'партии' : 'партий'}, договоров: ${new Set(Object.values(byC).map(x => x.c.id)).size}</span></b></div>`;
       return out;
     },
     submit: v => { acceptShipment(sh, v.date); autoExecuteAccruals(); toast('Принята в переработку, начисления созданы', 'ok'); },
@@ -2875,7 +2935,7 @@ function formAccept(sh) {
 /* ================= ЛОТЫ ================= */
 function viewLots() {
   return listPage({
-    id: 'lots', title: 'Партии', titleExtra: stage('mvp1'), subtitle: 'Учётные партии внутри отгрузок: четыре разреза химии, плановый и итоговый выход, стоимость переработки.',
+    id: 'lots', title: 'Партии', titleExtra: stage('mvp1'), subtitle: 'Учётные партии внутри отгрузок: четыре разреза химии, плановый и итоговый выход.',
     rows: vis.lots(), search: r => [r.id, assetName(r.assetId), procName(shipment(r.shipmentId).procId)].join(' '),
     filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => r.assetId }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => shipment(r.shipmentId).procId }],
     quick: [{ key: 'arb', label: 'Требуется арбитраж', test: r => r.arbitrationRequired && !r.finalConfirmed }, { key: 'noconf', label: 'Без итоговых показателей', test: r => r.status === 'Прибыла' && !r.finalConfirmed }],
@@ -2912,6 +2972,7 @@ function viewLot(id) {
     { label: 'Снять подтверждение', act: 'unconfirm', tag: stage('mvp2', 'А34'), disabled: !l.finalConfirmed || finalsDone, title: finalsDone ? 'Финальные начисления исполнены — только администратор' : '' },
     'sep', { hd: 'Изменение документа' },
     { label: 'Изменить нашу химию', act: 'editOurChem', tag: stage('mvp2', 'А38'), disabled: l.status === 'Отмена отправки' },
+    { label: 'Изменить вид готовой продукции', act: 'lotOutput', tag: stage('mvp1'), disabled: !['Планируется', 'Отправлена', 'Прибыла'].includes(l.status) || !isRefinery(sh.procId), title: !isRefinery(sh.procId) ? 'Только для отгрузок на аффинажный завод' : !['Планируется', 'Отправлена', 'Прибыла'].includes(l.status) ? 'Только до приёмки в переработку' : '' },
     { label: 'Добавить начисление вручную', act: 'newAccrualLot', tag: stage('mvp1'), disabled: l.status !== 'В переработке' },
     'sep', { hd: 'Администратор' },
     { label: 'Сменить статус вручную', act: 'statusLot', tag: stage('mvp1'), disabled: !isAdmin() },
@@ -2922,12 +2983,10 @@ function viewLot(id) {
     { l: 'Происхождение металла', v: `${originCell(l.assetId, l.sourceId)} <span class="muted small">→ счёт «${VAT_NAME(isVat(l.assetId, l.sourceId))}»</span>` },
   ], 'c3')}</div>`;
   let body = '';
-  if (t.cur === 'main') body = shipBlock + `<div class="panel"><div class="pt"><h2>Договор, условия и выход</h2></div>${fields([
+  if (t.cur === 'main') body = shipBlock + `<div class="panel"><div class="pt"><h2>Договор, извлечение и выход</h2></div>${fields([
     { l: 'Договор переработки', v: pc ? refLink('procContract', pc.id, pc.no) + ' <span class="muted small">зафиксирован при приёмке</span>' : '<span class="muted">фиксируется при приёмке</span>' },
-    { l: 'Условие: плановое (по нашей химии)', v: condName(l.condPlanId) ? esc(condName(l.condPlanId)) : '<span class="neg">не найдено</span>' },
-    { l: 'Условие: итоговое (по итоговой химии)', v: l.finalConfirmed ? (condName(l.condFinalId) ? esc(condName(l.condFinalId)) : '<span class="neg">не найдено — стоимость пуста</span>') : null },
+    { l: 'Извлечение по договору (по нашей химии)', v: l.extrPlan ? esc(extrLabel(l.extrPlan)) : '<span class="neg">не найдено</span>' },
     { l: 'Плановый выход Au / Ag', v: `${fmtKg(l.Au_yield_plan)} / ${fmtKg(l.Ag_yield_plan)}` }, { l: 'Итоговый выход Au / Ag', v: l.finalConfirmed ? `<b>${fmtKg(l.Au_yield_final)} / ${fmtKg(l.Ag_yield_final)}</b>` : null },
-    { l: 'Стоимость переработки', v: l.processingCost != null ? `<b>${fmtRub(l.processingCost)}</b> <span class="muted small">итоговый выход × тариф итогового условия</span>` : null },
     { l: 'Требуется арбитраж', v: l.arbitrationRequired ? '<span class="badge amber">да</span>' : yesNo(false) }, { l: 'Итоговые показатели подтверждены', v: l.finalConfirmed ? `<span class="chk">✓ ${esc(user(l.confirmedBy).name)}, ${fmtD(l.confirmedAt)}, источник: ${sourceName(l.finalSource)}</span>` : yesNo(false) },
     { l: 'Завершение переработки: план / факт', v: `${fmtD(l.endPlan)} / ${fmtD(l.endFact)}` },
     { l: 'Документы по партии', v: [l.specOur, l.specProc, l.specArb].concat(l.docs || []).filter(Boolean).map(x => `<span class="att-file" title="вложение (имитация)">${ICON_CLIP}${esc(x)}</span>`).join(' &nbsp; '), span: 3 },
@@ -2939,20 +2998,20 @@ function viewLot(id) {
       <button class="btn" data-act="arbChem" ${l.status !== 'В переработке' || l.finalConfirmed ? 'disabled' : ''}>Внести показатели арбитража</button>
       <button class="btn primary" data-act="confirmFinal" ${l.status !== 'В переработке' || l.finalConfirmed ? 'disabled' : ''}>Подтвердить итоговые показатели ${stage('mvp2', 'А33')}</button>
       <button class="btn" data-act="unconfirm" ${!l.finalConfirmed || finalsDone ? 'disabled' : ''}>Снять подтверждение ${stage('mvp2', 'А34')}</button>
-    </div>${l.finalConfirmed ? `<div class="note ok" style="margin-top:12px">Итоговые показатели подтверждены ${fmtD(l.confirmedAt)} (${esc(user(l.confirmedBy).name)}), источник — ${sourceName(l.finalSource)}. Итоговое условие: ${condName(l.condFinalId) ? esc(condName(l.condFinalId)) : '<span class="neg">не найдено</span>'}; стоимость переработки ${fmtRub(l.processingCost)}.</div>` : l.arbitrationRequired ? `<div class="note warn" style="margin-top:12px">Расхождение с химией переработчика выше порога — партия помечена «Требуется арбитраж». Арбитраж необязателен: сотрудник решает, проводить ли экспертизу, и выбирает источник итоговых показателей осознанно.</div>` : ''}</div>`;
+    </div>${l.finalConfirmed ? `<div class="note ok" style="margin-top:12px">Итоговые показатели подтверждены ${fmtD(l.confirmedAt)} (${esc(user(l.confirmedBy).name)}), источник — ${sourceName(l.finalSource)}.</div>` : l.arbitrationRequired ? `<div class="note warn" style="margin-top:12px">Расхождение с химией переработчика выше порога — партия помечена «Требуется арбитраж». Арбитраж необязателен: сотрудник решает, проводить ли экспертизу, и выбирает источник итоговых показателей осознанно.</div>` : ''}</div>`;
   if (t.cur === 'accr') body = `<div class="panel">${table({ id: 'lotaccr2', cols: accrualCols(), rows: accs, rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER })}</div>`;
   if (t.cur === 'tx') body = `<div class="panel"><div class="pt"><h2>Транзакции по счетам по партии</h2><span class="muted small">списания при отправке на следующий этап переработки (А4)</span></div>${txTable(txs)}</div>`;
   if (t.cur === 'hist') body = eventsPanel('lot', id);
   return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + refLink('shipment', sh.id) + ' / ' + esc(id), title: 'Партия ' + esc(id), titleExtra: badge(l.status) + (l.arbitrationRequired && !l.finalConfirmed ? ' <span class="badge amber">требуется арбитраж</span>' : ''), subtitle: `${esc(assetName(l.assetId))} → ${esc(procName(sh.procId))} · лигатурная масса ${fmtKg(l.ligMass)} · Au ${fmtPct(l.Au_conc_our)} / Ag ${fmtPct(l.Ag_conc_our)} (наша)`, actions })}
-  ${(() => { if (l.status !== 'В переработке') return ''; const fin = DB.accruals.filter(a => a.lotId === l.id && a.type === 'final' && a.status !== 'Отменено'); const finDone = fin.length && fin.every(a => a.status === 'Исполнено'); if (l.finalConfirmed) return finDone ? '' : `<div class="note ok small"><b>Итоговые показатели подтверждены.</b> Осталось: финальные начисления исполнит планировщик в плановую дату — ${fin.filter(a => a.status !== 'Исполнено').map(a => a.metal + ' ' + fmtD(a.planDate)).join(', ')}. После этого партия перейдёт в «Завершена переработка».</div>`; if (cutFilled(l, 'proc') || cutFilled(l, 'arb')) return l.arbitrationRequired && !cutFilled(l, 'arb') ? `<div class="note warn small"><b>Следующий шаг:</b> расхождение с заводом выше порога — внесите показатели арбитража («Сценарии → Внести показатели арбитража»), затем подтвердите итоговые показатели.</div>` : `<div class="note info small"><b>Следующий шаг:</b> показатели переработчика внесены — «Сценарии → Подтвердить итоговые показатели». Система посчитает итоговый выход, стоимость переработки и пересчитает финальные начисления.</div>`; return `<div class="note info small"><b>Следующий шаг:</b> когда завод пришлёт акт приёмки — «Сценарии → Внести показатели переработчика» (его химия по металлам). Пока их нет, подтвердить итог нельзя; предварительные начисления идут по нашей химии независимо от этого.</div>`; })()}${t.html}${body}`;
+  ${(() => { if (l.status !== 'В переработке') return ''; const fin = DB.accruals.filter(a => a.lotId === l.id && a.type === 'final' && a.status !== 'Отменено'); const finDone = fin.length && fin.every(a => a.status === 'Исполнено'); if (l.finalConfirmed) return finDone ? '' : `<div class="note ok small"><b>Итоговые показатели подтверждены.</b> Осталось: финальные начисления исполнит планировщик в плановую дату — ${fin.filter(a => a.status !== 'Исполнено').map(a => a.metal + ' ' + fmtD(a.planDate)).join(', ')}. После этого партия перейдёт в «Завершена переработка».</div>`; if (cutFilled(l, 'proc') || cutFilled(l, 'arb')) return l.arbitrationRequired && !cutFilled(l, 'arb') ? `<div class="note warn small"><b>Следующий шаг:</b> расхождение с заводом выше порога — внесите показатели арбитража («Сценарии → Внести показатели арбитража»), затем подтвердите итоговые показатели.</div>` : `<div class="note info small"><b>Следующий шаг:</b> показатели переработчика внесены — «Сценарии → Подтвердить итоговые показатели». Система посчитает итоговый выход и пересчитает финальные начисления.</div>`; return `<div class="note info small"><b>Следующий шаг:</b> когда завод пришлёт акт приёмки — «Сценарии → Внести показатели переработчика» (его химия по металлам). Пока их нет, подтвердить итог нельзя; предварительные начисления идут по нашей химии независимо от этого.</div>`; })()}${t.html}${body}`;
 }
 function formChem(l, cut) {
   const title = cut === 'proc' ? 'Показатели переработчика по документам приёмки' : 'Показатели арбитража (экспертной организации)';
   const cur = c => l[c] != null ? l[c] : '';
   // предзаполнение для разреза переработчика: химия завода обычно чуть ниже нашей (в пределах порога арбитража), выход — по его химии × извлечение
-  const cond = l.condPlanId ? byId('conditions', l.condPlanId) : null;
+  const ex = l.extrPlan || null;
   const delta = { Au: -0.08, Ag: -0.05 };
-  const def = m => cut === 'proc' && cur(m + '_conc_proc') === '' ? { conc: r2(l[m + '_conc_our'] + delta[m]), yld: r1(l.ligMass * (l[m + '_conc_our'] + delta[m]) / 100 * (cond ? cond[m + '_extr'] : 99) / 100) } : null;
+  const def = m => cut === 'proc' && cur(m + '_conc_proc') === '' ? { conc: r2(l[m + '_conc_our'] + delta[m]), yld: r1(l.ligMass * (l[m + '_conc_our'] + delta[m]) / 100 * (ex && ex[m] != null ? ex[m] : 99) / 100) } : null;
   const dAu = def('Au'), dAg = def('Ag');
   openForm({
     title: `${title}: партия ${l.id}`, tag: stage('mvp1'),
@@ -2975,20 +3034,25 @@ function formConfirmFinal(l) {
   const accs = accrualsOfLot(l.id);
   openForm({
     title: `Подтвердить итоговые показатели: партия ${l.id}`, tag: stage('mvp2', 'А33'),
-    note: `<div class="note info">Показатели выбранного разреза копируются в итоговый. Система определяет итоговое условие, стоимость переработки и расчётную массу финальных начислений: итоговый выход минус предварительные. Финальные начисления, чья плановая дата уже наступила, исполняются сразу плановой датой — в том числе задним числом.</div>`,
+    note: `<div class="note info">Показатели выбранного разреза копируются в итоговый. Система определяет расчётную массу финальных начислений: итоговый выход минус предварительные. Финальные начисления, чья плановая дата уже наступила, исполняются сразу плановой датой — в том числе задним числом.</div>`,
     fields: [{ name: 'source', label: 'Источник итоговых показателей', type: 'select', required: true, options: [{ value: 'proc', label: 'Переработчика' }, { value: 'arb', label: 'Арбитраж' }, { value: 'our', label: 'Наша (нетипично)' }], value: l.arbitrationRequired && cutFilled(l, 'arb') ? 'arb' : 'proc' }],
     live: v => {
       const cut = v.source; if (!cutFilled(l, cut)) return `<span class="neg">В разрезе «${sourceName(cut)}» заполнены не все показатели — подтверждение будет заблокировано.</span>`;
-      const condF = pickCondition(l.procContractId, chemOf(l, cut));
-      let out = `<div class="lr"><span>Итоговое условие</span><b>${condF ? esc(condF.name) : '<span class="warn">не найдено</span>'}</b></div>`;
-      let cost = 0;
-      METALS.forEach(m => { const y = cut === 'our' ? l[m + '_yield_plan'] : l[m + '_yield_' + cut]; const fin = accs.find(a => a.metal === m && a.type === 'final'); const prel = accs.filter(a => a.metal === m && a.type === 'prelim' && a.status !== 'Отменено'); const calc = r1(y - sum(prel, a => a.status === 'Исполнено' ? a.factMass : a.planMass)); if (condF) cost += y * condF[m + '_tariff']; out += `<div class="lr"><span>${m}: итоговый выход ${fmtKg(y)} − предварительные ${fmtKg(sum(prel, a => a.status === 'Исполнено' ? a.factMass : a.planMass))}</span><b class="${calc < 0 ? 'neg' : ''}">финальное ${fmtKg(calc)}${fin ? (fin.planDate <= DB.today ? ` — исполнится сразу датой ${fmtD(fin.planDate)}` : ` — исполнится ${fmtD(fin.planDate)}`) : ''}</b></div>`; });
-      out += `<div class="lr"><span>Стоимость переработки</span><b>${condF ? fmtRub(r2(cost)) : '—'}</b></div>`;
+      let out = '';
+      METALS.forEach(m => { const y = cut === 'our' ? l[m + '_yield_plan'] : l[m + '_yield_' + cut]; const fin = accs.find(a => a.metal === m && a.type === 'final'); const prel = accs.filter(a => a.metal === m && a.type === 'prelim' && a.status !== 'Отменено'); const calc = r1(y - sum(prel, a => a.status === 'Исполнено' ? a.factMass : a.planMass)); out += `<div class="lr"><span>${m}: итоговый выход ${fmtKg(y)} − предварительные ${fmtKg(sum(prel, a => a.status === 'Исполнено' ? a.factMass : a.planMass))}</span><b class="${calc < 0 ? 'neg' : ''}">финальное ${fmtKg(calc)}${fin ? (fin.planDate <= DB.today ? ` — исполнится сразу датой ${fmtD(fin.planDate)}` : ` — исполнится ${fmtD(fin.planDate)}`) : ''}</b></div>`; });
       return out;
     },
     submit: v => { confirmFinal(l, v.source, DB.today, DB.currentUserId); toast('Итоговые показатели подтверждены', 'ok'); },
     submitLabel: 'Подтвердить',
   });
+}
+function formLotOutput(l) {
+  const sh = shipment(l.shipmentId);
+  openForm({ title: 'Вид готовой продукции: партия ' + l.id, tag: stage('mvp1'),
+    note: '<div class="note info">Что завод изготовит из партии: аффинированный металл или сплав золотой. Если в договоре для выбранного вида заданы свои правила начисления, сроки возьмутся из них. Меняется только до приёмки в переработку.</div>',
+    fields: [{ name: 'outputProductId', label: 'Готовая продукция', type: 'select', options: DB.productTypes.filter(p => p.stage === 'готовая продукция').map(p => ({ value: p.id, label: p.name })), value: l.outputProductId, required: true }],
+    live: v => { const d = expectedAccept(sh) || DB.today; const c = findProcContract(l.assetId, sh.procId, sh.productId, d); if (!c) return `<div class="lr"><span>Договор на ${fmtD(d)}</span><b class="warn">не найден — сроки появятся после заведения договора</b></div>`; const rs = rulesFor(c.id, v.outputProductId); return `<div class="lr"><span>Договор</span><b>${esc(c.no)}</b></div>` + METALS.map(m => `<div class="lr"><span>${m}</span><b>${rs.filter(r => r.metal === m).map(r => (r.type === 'prelim' ? r.share + ' % через ' : 'финал через ') + ruleTerm(r)).join(', ') || '—'}${rs.some(r => r.metal === m && r.outputProductId) ? ' <span class="muted small">особые правила для этого вида</span>' : ''}</b></div>`).join(''); },
+    submit: v => { setLotOutput(l, v.outputProductId); toast('Вид готовой продукции сохранён', 'ok'); } });
 }
 function formEditOurChem(l) {
   openForm({
@@ -3038,8 +3102,8 @@ function viewAccrual(id) {
   return `${pageHeader({ crumbs: link('#/accruals', 'Начисления') + ' / ' + esc(id), title: 'Начисление ' + esc(id), titleExtra: badge(a.status) + ' ' + metalTag(a.metal) + (isWaitingFinal(a) ? ' <span class="badge red">ждёт итоговых показателей</span>' : ''), subtitle: `${a.type === 'prelim' ? 'Предварительное №' + a.seq : 'Финальное'} начисление ${a.metal} по партии ${esc(a.lotId)} · ${esc(assetName(a.assetId))} → ${esc(procName(a.procId))}`, actions })}
   <div class="panel"><div class="pt"><h2>Начисление</h2></div>${fields([
     { l: 'Партия', v: refLink('lot', a.lotId) }, { l: 'Отгрузка', v: refLink('shipment', a.shipmentId) }, { l: 'Собственник / переработчик', v: `${esc(assetName(a.assetId))} / ${esc(procName(a.procId))}` },
-    { l: 'Металл', v: metalTag(a.metal) }, { l: 'Тип начисления', v: a.type === 'prelim' ? `предварительное, №${a.seq}` : 'финальное' }, { l: 'Правило начисления', v: rule ? `${rule.type === 'prelim' ? rule.share + ' % через ' : 'финал через '}${rule.days} р.д. (${esc(procContract(rule.contractId).no)})` : '—' },
-    { l: 'Плановая дата', v: fmtD(a.planDate) + ' <span class="muted small">прибытие + срок в рабочих днях</span>' }, { l: 'Плановая масса', v: fmtKg(a.planMass) + ' <span class="muted small">по нашей химии</span>' }, { l: 'Расчётная масса (финальное)', v: a.calcMass != null ? `<span class="${a.calcMass < 0 ? 'neg' : ''}">${fmtKg(a.calcMass)}</span> <span class="muted small">итоговый выход − предварительные</span>` : null },
+    { l: 'Металл', v: metalTag(a.metal) }, { l: 'Тип начисления', v: a.type === 'prelim' ? `предварительное, №${a.seq}` : 'финальное' }, { l: 'Правило начисления', v: rule ? `${rule.type === 'prelim' ? rule.share + ' % через ' : 'финал через '}${ruleTerm(rule)}${rule.outputProductId ? ', ' + esc(ruleOutName(rule)) : ''} (${esc(procContract(rule.contractId).no)})` : '—' },
+    { l: 'Плановая дата', v: fmtD(a.planDate) + ' <span class="muted small">приёмка + срок правила</span>' }, { l: 'Плановая масса', v: fmtKg(a.planMass) + ` <span class="muted small">${a.type === 'prelim' ? 'доля от массы по нашей химии' : 'плановый выход − предварительные'}</span>` }, { l: 'Расчётная масса (финальное)', v: a.calcMass != null ? `<span class="${a.calcMass < 0 ? 'neg' : ''}">${fmtKg(a.calcMass)}</span> <span class="muted small">итоговый выход − предварительные</span>` : null },
     { l: 'Фактическая дата', v: fmtD(a.factDate) }, { l: 'Фактическая масса', v: a.factMass != null ? `<b class="${a.factMass < 0 ? 'neg' : ''}">${fmtKg(a.factMass)}</b>${a.factMass < 0 ? ' <span class="badge red">уменьшение счёта</span>' : ''}` : null }, { l: 'Целевой счёт', v: refLink('account', a.accountId, accountName(account(a.accountId))) },
     { l: 'Подтверждающий документ', v: a.doc ? esc(a.doc) : '<span class="muted">не требуется: документы по итоговым показателям хранятся в партии</span>' }, { l: 'Комментарий', v: esc(a.comment) },
   ])}</div>
@@ -3060,53 +3124,47 @@ function formExecAccrual(a) {
 /* ================= ДОГОВОРЫ ПЕРЕРАБОТКИ ================= */
 function viewProcContracts() {
   return listPage({
-    id: 'pcs', title: 'Договоры переработки', titleExtra: stage('mvp1'), subtitle: 'Собственник × переработчик × тип продукции на период. Внутри — условия (диапазоны химии, извлечение, тариф) и правила начисления (сроки и доли по металлам).',
+    id: 'pcs', title: 'Договоры переработки', titleExtra: stage('mvp1'), subtitle: 'Собственник × переработчик × тип продукции на период. Внутри — таблица извлечения (по содержанию металла в сырье) и правила начисления (сроки и доли по металлам).',
     actions: `<button class="btn primary" data-act="newProcContract">+ Создать договор</button>`,
     rows: vis.procContracts(), search: r => [r.no, assetName(r.assetId), procName(r.procId)].join(' '),
     filters: [{ key: 'status', label: 'Статус', options: opt(['Проект', 'Действует', 'Завершён']), get: r => r.status }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => r.procId }],
     cols: [
       { key: 'no', label: 'Номер', render: r => `<b>${esc(r.no)}</b>` }, { key: 'asset', label: 'Собственник', val: r => assetName(r.assetId) }, { key: 'proc', label: 'Переработчик', val: r => procName(r.procId) }, { key: 'product', label: 'Тип продукции', val: r => productType(r.productId).name },
-      { key: 'period', label: 'Период', val: r => `${fmtD(r.dateFrom)} – ${fmtD(r.dateTo)}`, sortVal: r => r.dateFrom }, { key: 'conds', label: 'Условий', num: true, val: r => contractConditions(r.id).length }, { key: 'rules', label: 'Правил', num: true, val: r => contractRules(r.id).length },
-      { key: 'volAu', label: 'Объём Au: остаток', num: true, sortVal: r => r.volumeAu, render: r => r.volumeAu != null ? volCell(r, 'Au') : '<span class="muted">—</span>' }, { key: 'volAg', label: 'Объём Ag: остаток', num: true, sortVal: r => r.volumeAg, render: r => r.volumeAg != null ? volCell(r, 'Ag') : '<span class="muted">—</span>' },
+      { key: 'period', label: 'Период', val: r => `${fmtD(r.dateFrom)} – ${fmtD(r.dateTo)}`, sortVal: r => r.dateFrom }, { key: 'conds', label: 'Строк извлечения', num: true, val: r => contractConditions(r.id).length }, { key: 'rules', label: 'Правил', num: true, val: r => contractRules(r.id).length },
       { key: 'lots', label: 'Партий', num: true, val: r => DB.lots.filter(l => l.procContractId === r.id).length }, { key: 'status', label: 'Статус', render: r => badge(r.status) },
     ], rowHref: r => H.procContract(r.id), defaultSort: { key: 'period', dir: 'desc' },
   });
 }
-function volCell(c, m) { const v = c['volume' + m], u = contractVolumeUsed(c.id, m); const rem = v - u; return `<span class="${rem < 0 ? 'neg' : ''}">${fmtKg(rem)}</span> <span class="muted small">из ${fmtKg(v)}</span>`; }
 function viewProcContract(id) {
   const c = procContract(id); if (!c) return notFound('Договор'); if (!canSee(c.groupId)) return noAccess('Договор');
   const conds = contractConditions(id), rules = contractRules(id);
   const lots = DB.lots.filter(l => l.procContractId === id);
-  const scs = DB.salesContracts.filter(s => s.procContractId === id), trs = DB.transfers.filter(t => METALS.some(m => t[m + '_procContractId'] === id));
-  const t = tabs('pc_' + id, [{ key: 'cond', label: 'Условия', count: conds.length }, { key: 'rules', label: 'Правила начисления', count: rules.length }, { key: 'vol', label: 'Объём' }, { key: 'lots', label: 'Партии по договору', count: lots.length }]);
+  const t = tabs('pc_' + id, [{ key: 'cond', label: 'Извлечение', count: conds.length }, { key: 'rules', label: 'Правила начисления', count: rules.length }, { key: 'lots', label: 'Партии по договору', count: lots.length }]);
   let body = '';
-  if (t.cur === 'cond') body = `<div class="panel"><div class="pt"><h2>Условия переработки</h2><span class="muted small">диапазоны не пересекаются (А26); условие партии — то, в чьи диапазоны попадают концентрации всех металлов</span></div>${table({ id: 'pcc', compact: true, rows: conds, cols: [
-    { key: 'name', label: 'Наименование в договоре', val: r => r.name }, { key: 'order', label: '№', num: true, val: r => r.order },
-    { key: 'au', label: 'Au: концентрация от–до', val: r => `${fmtPct(r.Au_from)} – ${fmtPct(r.Au_to)}` }, { key: 'ag', label: 'Ag: концентрация от–до', val: r => `${fmtPct(r.Ag_from)} – ${fmtPct(r.Ag_to)}` },
-    { key: 'aue', label: 'Извлечение Au', num: true, val: r => fmtPct(r.Au_extr) }, { key: 'age', label: 'Извлечение Ag', num: true, val: r => fmtPct(r.Ag_extr) },
-    { key: 'aut', label: 'Тариф Au, ₽/г', num: true, val: r => fmtNum(r.Au_tariff, 2) }, { key: 'agt', label: 'Тариф Ag, ₽/г', num: true, val: r => fmtNum(r.Ag_tariff, 2) },
-    { key: 'lots', label: 'Партий (план/итог)', num: true, val: r => `${DB.lots.filter(l => l.condPlanId === r.id).length} / ${DB.lots.filter(l => l.condFinalId === r.id).length}` },
-    { key: 'act', label: '', sortable: false, render: r => c.status === 'Завершён' ? '' : rowActs([{ label: 'Изменить', act: 'editCondition', id: r.id, disabled: c.status === 'Действует', title: 'В действующем договоре условие не меняется' }, { label: 'Удалить', act: 'deleteCondition', id: r.id, danger: true, disabled: c.status === 'Действует' || !isAdmin() }]) },
-  ] })}<div style="margin-top:10px"><button class="btn" data-act="addCondition" ${c.status === 'Завершён' ? 'disabled' : ''}>+ Добавить условие ${c.status === 'Действует' ? '<span class="muted small">на новый диапазон</span>' : ''}</button></div></div>`;
-  if (t.cur === 'rules') body = `<div class="panel"><div class="pt"><h2>Правила начисления</h2><span class="muted small">общие для всех условий договора, различаются по металлам; сроки — рабочие дни от приёмки в переработку</span></div>${table({ id: 'pcr', compact: true, rows: rules, cols: [
-    { key: 'metal', label: 'Металл', render: r => metalTag(r.metal) }, { key: 'type', label: 'Тип', val: r => r.type === 'prelim' ? 'предварительное' : 'финальное' }, { key: 'seq', label: '№ в пределах металла', num: true, val: r => r.seq }, { key: 'days', label: 'Срок, рабочих дней', num: true, val: r => r.days }, { key: 'share', label: 'Доля, %', num: true, val: r => r.share != null ? fmtPct(r.share) : '— (до итогового выхода)' },
+  if (t.cur === 'cond') body = `<div class="panel"><div class="pt"><h2>Таблица извлечения</h2><span class="muted small">по каждому металлу отдельно, как в договоре: содержание металла в сырье → извлечение; строка подбирается по нашей химии партии, диапазоны одного металла не пересекаются (А26)</span></div>${table({ id: 'pcc', compact: true, rows: conds, cols: [
+    { key: 'metal', label: 'Металл', render: r => metalTag(r.metal), sortVal: r => r.metal },
+    { key: 'range', label: 'Содержание в сырье, от–до', sortVal: r => r.from, val: r => `${fmtPct(r.from)} – ${fmtPct(r.to)}` },
+    { key: 'extr', label: 'Извлечение', num: true, sortVal: r => r.extr, val: r => fmtPct(r.extr) },
+    { key: 'act', label: '', sortable: false, render: r => c.status === 'Завершён' ? '' : rowActs([{ label: 'Изменить', act: 'editCondition', id: r.id, disabled: c.status === 'Действует', title: 'В действующем договоре строка не меняется' }, { label: 'Удалить', act: 'deleteCondition', id: r.id, danger: true, disabled: c.status === 'Действует' || !isAdmin() }]) },
+  ] })}<div style="margin-top:10px"><button class="btn" data-act="addCondition" ${c.status === 'Завершён' ? 'disabled' : ''}>+ Добавить строку ${c.status === 'Действует' ? '<span class="muted small">на новый диапазон</span>' : ''}</button></div>
+  <div class="note info small" style="margin-top:10px">Плановый выход партии = масса металла по нашей химии × извлечение из строки, в диапазон которой попало содержание. Итоговый выход вводится из расчёта переработчика.</div></div>`;
+  if (t.cur === 'rules') body = `<div class="panel"><div class="pt"><h2>Правила начисления</h2><span class="muted small">общие для всех условий договора, различаются по металлам и, если задано, по виду готовой продукции; сроки — от приёмки в переработку, в рабочих или календарных днях</span></div>${table({ id: 'pcr', compact: true, rows: rules, cols: [
+    { key: 'metal', label: 'Металл', render: r => metalTag(r.metal) }, { key: 'type', label: 'Тип', val: r => r.type === 'prelim' ? 'предварительное' : 'финальное' }, { key: 'seq', label: '№ в пределах металла', num: true, val: r => r.seq }, { key: 'out', label: 'Готовая продукция', val: r => ruleOutName(r) }, { key: 'days', label: 'Срок от приёмки', num: true, sortVal: r => r.days, val: r => ruleTerm(r) }, { key: 'share', label: 'Доля, %', num: true, val: r => r.share != null ? fmtPct(r.share) + ' от массы по нашей химии' : '— (до итогового выхода)' },
     { key: 'act', label: '', sortable: false, render: r => c.status !== 'Проект' ? '' : rowActs([{ label: 'Изменить', act: 'editRule', id: r.id }, { label: 'Удалить', act: 'deleteRule', id: r.id, danger: true, disabled: !isAdmin() }]) },
   ] })}<div style="margin-top:10px"><button class="btn" data-act="addRule" ${c.status !== 'Проект' ? 'disabled title="В действующем договоре правила не меняются — новый договор"' : ''}>+ Добавить правило</button></div>
-  <div class="note info small" style="margin-top:10px">Пример по договору: партия с плановым выходом 100 кг Au → ${rules.filter(r => r.metal === 'Au').map(r => r.type === 'prelim' ? `${r.share} кг через ${r.days} р.д.` : `остаток до итогового выхода через ${r.days} р.д.`).join(', ')}.</div></div>`;
-  if (t.cur === 'vol') body = c.volumeAu == null ? `<div class="note info">Объём задаётся только для договоров с аффинажным заводом. У промежуточного переработчика объём не контролируется.</div>` : `<div class="grid2">${METALS.map(m => { const v = c['volume' + m], u = contractVolumeUsed(id, m); return `<div class="kpi"><div class="kl"><span>${metalTag(m)} объём по договору</span></div><div class="kv">${fmtKg(v - u)}<span class="u">остаток</span></div><div class="ks">Объём ${fmtKg(v)} · израсходовано ${fmtKg(u)} (неотменённые контракты и перемещения со ссылкой на договор)</div><div class="bar"><i class="${u / v >= 0.9 ? 'red' : u / v >= 0.8 ? 'amber' : ''}" style="width:${Math.min(100, u / v * 100)}%"></i></div></div>`; }).join('')}</div>
-    <div class="panel"><div class="pt"><h2>Контракты продажи по договору</h2></div>${table({ id: 'pcsc', compact: true, rows: scs, rowHref: r => H.contract(r.id), cols: [{ key: 'id', label: 'Контракт', val: r => r.id }, { key: 'deal', label: 'Сделка / клиент', val: r => `${r.dealId} · ${client(deal(r.dealId).clientId).name}` }, { key: 'date', label: 'Дата', val: r => fmtD(r.date) }, { key: 'metal', label: 'Металл', render: r => metalTag(dealMetal(r)) }, { key: 'mass', label: 'Масса', num: true, render: r => fmtKg(r.mass) }, { key: 'status', label: 'Статус', render: r => badge(r.status) }] })}</div>
-    <div class="panel"><div class="pt"><h2>Перемещения по договору</h2></div>${table({ id: 'pctr', compact: true, rows: trs, rowHref: r => H.transfer(r.id), cols: [{ key: 'id', label: 'Перемещение', val: r => r.id }, { key: 'date', label: 'Дата', val: r => fmtD(r.date) }, { key: 'route', label: 'Маршрут', val: r => `${locName(r.fromLocId)} → ${locName(r.toLocId)}` }, { key: 'au', label: 'Au', num: true, render: r => fmtKg(r.Au_mass) }, { key: 'ag', label: 'Ag', num: true, render: r => fmtKg(r.Ag_mass) }, { key: 'status', label: 'Статус', render: r => badge(r.status) }] })}</div>`;
+  <div class="note info small" style="margin-top:10px">Пример по договору: в партии 100 кг Au по нашей химии → ${rules.filter(r => r.metal === 'Au' && !r.outputProductId).map(r => r.type === 'prelim' ? `${r.share} кг через ${ruleTerm(r)}` : `остаток до итогового выхода через ${ruleTerm(r)}`).join(', ')} Если для вида готовой продукции партии заданы свои правила, применяются они; иначе — правила с пометкой «любая».</div></div>`;
   if (t.cur === 'lots') body = `<div class="panel">${table({ id: 'pclots', cols: lotCols({ withShipment: true }), rows: lots, rowHref: r => H.lot(r.id), totals: true })}</div>`;
   const errs = c.status === 'Проект' ? checkContractRules(c.id) : [];
   const pcActions = `<button class="btn" data-act="editProcContract" ${c.status === 'Завершён' ? 'disabled' : ''}>Редактировать</button>` + actionsMenu([
     { label: 'Перевести в «Действует»', act: 'activateProcContract', tag: stage('mvp2', 'А25/А26'), disabled: c.status !== 'Проект', title: errs.length ? errs.join('; ') : '' },
     { label: 'Завершить договор', act: 'finishProcContract', tag: stage('mvp1'), disabled: c.status !== 'Действует' },
+    { label: 'Создать копию договора', act: 'copyProcContract', tag: stage('mvp1'), title: 'Новый договор-проект с теми же условиями и правилами — для изменения условий посреди года' },
     'sep', { hd: 'Администратор' },
     { label: 'Удалить договор', act: 'deleteProcContract', disabled: !isAdmin() || c.status !== 'Проект', title: 'Только проект без партий' },
   ]);
   return `${pageHeader({ crumbs: link('#/proc-contracts', 'Договоры переработки') + ' / ' + esc(c.no), title: esc(c.no), titleExtra: badge(c.status), subtitle: `${esc(assetName(c.assetId))} × ${esc(procName(c.procId))} × ${esc(productType(c.productId).name)} · ${fmtD(c.dateFrom)} – ${fmtD(c.dateTo)}`, actions: pcActions })}
   ${c.status === 'Проект' && errs.length ? `<div class="note warn"><b>Для перехода в «Действует» (А26):</b><ul>${errs.map(e => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
-  <div class="panel">${fields([{ l: 'Собственник', v: esc(assetName(c.assetId)) }, { l: 'Переработчик', v: esc(procName(c.procId)) + ` <span class="muted">(${isRefinery(c.procId) ? 'АЗ' : 'промежуточный'})</span>` }, { l: 'Тип продукции', v: esc(productType(c.productId).name) }, { l: 'Дата заключения', v: fmtD(c.signed) }, { l: 'Период действия', v: `${fmtD(c.dateFrom)} – ${fmtD(c.dateTo)}` }, { l: 'Лаг приёмки', v: `${acceptLagOf(c)} к.д. <span class="muted small">от прибытия до приёмки в переработку; сроки начислений — от приёмки</span>` }, { l: 'Файл договора', v: esc(c.file) }, c.comment ? { l: 'Комментарий', v: esc(c.comment), span: 3 } : null])}</div>
+  <div class="panel">${fields([{ l: 'Собственник', v: esc(assetName(c.assetId)) }, { l: 'Переработчик', v: esc(procName(c.procId)) + ` <span class="muted">(${isRefinery(c.procId) ? 'АЗ' : 'промежуточный'})</span>` }, { l: 'Тип продукции', v: esc(productType(c.productId).name) }, { l: 'Дата заключения', v: fmtD(c.signed) }, { l: 'Период действия', v: `${fmtD(c.dateFrom)} – ${fmtD(c.dateTo)}` }, { l: 'Лаг приёмки', v: `${acceptLagOf(c)} к.д. <span class="muted small">от прибытия до приёмки в переработку; сроки начислений — от приёмки</span>` }, { l: 'Файл договора', v: c.file ? `<span class="att-file" title="вложение (имитация)">${ICON_CLIP}${esc(c.file)}</span>` : null }, c.comment ? { l: 'Комментарий', v: esc(c.comment), span: 3 } : null])}</div>
   ${t.html}${body}`;
 }
 
@@ -3313,7 +3371,7 @@ function viewContract(id) {
   const c = salesContract(id); if (!c) return notFound('Контракт'); const d = deal(c.dealId); if (!canSee(dealGroups(d))) return noAccess('Контракт');
   const pays = contractPayments(id); const txs = DB.transactions.filter(t => t.contractId === id); const items = DB.items.filter(i => i.contractId === id);
   const t = tabs('sc_' + id, [{ key: 'main', label: 'Общее' }, { key: 'pays', label: 'Оплаты', count: pays.length }, { key: 'tx', label: 'Транзакции по счетам', count: txs.length }, ...(items.length ? [{ key: 'items', label: 'Товарные позиции', count: items.length }] : []), { key: 'hist', label: 'История' }]);
-  const lim = c.limitId && limit(c.limitId), pc = c.procContractId && procContract(c.procContractId);
+  const lim = c.limitId && limit(c.limitId);
   const active = !['Предварительная', 'Отменена'].includes(c.status);
   const actions = `<button class="btn" data-act="editContractMisc" ${c.status === 'Отменена' ? 'disabled' : ''}>Редактировать</button>` + actionsMenu([
     { hd: 'Исполнение' },
@@ -3339,7 +3397,7 @@ function viewContract(id) {
     { l: 'Место забора', v: esc(locName(c.pickupLocId)) }, { l: 'Счёт-источник', v: c.accountId ? refLink('account', c.accountId, accountName(account(c.accountId))) : '—' }, { l: 'Спецперевозчик / логистика', v: `${esc(carrier(c.carrierId).name)} · ${esc(LOGISTICS[c.logistics])}` },
     { l: 'Грузополучатель', v: esc(client(c.consigneeId).name) }, { l: 'Условия оплаты', v: esc(c.payTerms) }, { l: 'Статус', v: badge(c.status) },
     { l: 'Лимит (расход по лигатуре)', v: lim ? `${refLink('limit', lim.id, lim.name)} <span class="muted small">расход ${fmtKg(contractLig(c))} · остаток ${fmtKg(limitRemaining(lim))}</span>` : (locById(c.pickupLocId).type === 'processor' ? '<span class="warn">не найден — операция в сверке</span>' : '<span class="muted">не расходуется: забор не с аффинажного завода</span>') },
-    { l: 'Договор переработки (объём)', v: pc ? refLink('procContract', pc.id, pc.no) : '<span class="muted">—</span>' }, { l: 'Признак «Отгрузка»', v: active ? badge(contractShipFlag(c)) : '—' },
+    { l: 'Признак «Отгрузка»', v: active ? badge(contractShipFlag(c)) : '—' },
     { l: 'Дата передачи спецперевозчику', v: fmtD(c.transferDate) }, { l: 'Дата получения покупателем', v: fmtD(c.receivedDate) }, { l: 'Признак «Оплата»', v: active ? badge(contractPayFlag(c)) : '—' },
     { l: 'Отчёт о переходе собственности в ГИИС ДМДК', v: c.transferDate ? (c.giisReported ? `<span class="chk">✓ ${fmtD(c.giisReported)}</span>` : `<span class="${addDays(c.transferDate, 5) < DB.today ? 'neg' : 'warn'}">не подан · срок ${fmtD(addDays(c.transferDate, 5))} (5 к.д. после передачи)</span>`) + ' ' + stage('proto') : null },
     { l: 'Сумма поступивших оплат, ₽', v: fmtRub(contractPaidRub(c)) }, { l: 'Оплачено, USD', v: fmtUsd(contractPaidUSD(c)) }, { l: 'Остаток к оплате, USD', v: active ? `<b>${fmtUsd(contractRemainingUSD(c))}</b>${contractPayFlag(c) === 'полностью' && contractPaidUSD(c) > 0 ? ' <span class="muted small">≤ допуска ' + fmtUsd(DB.params.payTolerance) + ' — оплата полностью</span>' : ''}` : '—' },
@@ -3609,7 +3667,7 @@ function viewTransfer(id) {
   return `${pageHeader({ crumbs: link('#/transfers', 'Перемещения') + ' / ' + esc(id), title: 'Перемещение ' + esc(id), titleExtra: badge(t.status), subtitle: `${esc(assetName(t.assetId))} · ${esc(locName(t.fromLocId))} → ${esc(locName(t.toLocId))} · ${fmtD(t.date)}`, actions })}
   <div class="panel">${fields([
     { l: 'Собственник (собственник обоих счетов)', v: esc(assetName(t.assetId)) }, { l: 'Откуда', v: esc(locName(t.fromLocId)) }, { l: 'Куда', v: esc(locName(t.toLocId)) }, { l: 'Спецперевозчик', v: esc(carrier(t.carrierId).name) }, { l: 'Дата перемещения', v: fmtD(t.date) + ' <span class="muted small">дата обеих транзакций</span>' }, { l: 'Лигатурная масса', v: fmtKg(t.ligMass) },
-    ...METALS.flatMap(m => t[m + '_mass'] > 0 ? [{ l: `${m}: проба / хим. чистая масса`, v: `${t[m + '_fineness'] != null ? fmtPct(t[m + '_fineness']) : '—'} / <b>${fmtKg(t[m + '_mass'])}</b>` }, { l: `${m}: лимит / договор`, v: `${t[m + '_limitId'] ? refLink('limit', t[m + '_limitId'], limit(t[m + '_limitId']).name) : '<span class="muted">лимит не расходуется</span>'} / ${t[m + '_procContractId'] ? refLink('procContract', t[m + '_procContractId'], procContract(t[m + '_procContractId']).no) : '—'}` }] : []),
+    ...METALS.flatMap(m => t[m + '_mass'] > 0 ? [{ l: `${m}: проба / хим. чистая масса`, v: `${t[m + '_fineness'] != null ? fmtPct(t[m + '_fineness']) : '—'} / <b>${fmtKg(t[m + '_mass'])}</b>` }, { l: `${m}: лимит`, v: `${t[m + '_limitId'] ? refLink('limit', t[m + '_limitId'], limit(t[m + '_limitId']).name) : '<span class="muted">лимит не расходуется</span>'}` }] : []),
     { l: 'Статус', v: badge(t.status) }, t.comment ? { l: 'Комментарий', v: esc(t.comment) } : null, t.cancelReason ? { l: 'Причина отмены', v: esc(t.cancelReason), span: 3 } : null,
   ])}</div>
   <div class="panel"><div class="pt"><h2>Транзакции по счетам</h2><span class="muted small">по каждому металлу — списание с «Откуда» и начисление на «Куда» (А17)</span></div>${txTable(txs, { withAccount: true })}</div>${eventsPanel('transfer', id)}`;
@@ -3728,7 +3786,7 @@ function viewAnalytics() {
   const lims = vis.limits().filter(l => l.status === 'Действует');
   const lots = vis.lots().filter(l => l.Au_conc_proc != null);
   const done = vis.lots().filter(l => l.status === 'Завершена переработка');
-  const byProc = {}; done.forEach(l => { const s = shipment(l.shipmentId); const p = procName(s.procId); byProc[p] = byProc[p] || { n: 0, days: 0, cost: 0, yAu: 0, mAu: 0 }; byProc[p].n++; byProc[p].days += daysBetween(s.arrFact, l.endFact); byProc[p].cost += l.processingCost || 0; byProc[p].yAu += l.Au_yield_final || 0; byProc[p].mAu += l.Au_mass_our; });
+  const byProc = {}; done.forEach(l => { const s = shipment(l.shipmentId); const p = procName(s.procId); byProc[p] = byProc[p] || { n: 0, days: 0, yAu: 0, mAu: 0 }; byProc[p].n++; byProc[p].days += daysBetween(s.arrFact, l.endFact); byProc[p].yAu += l.Au_yield_final || 0; byProc[p].mAu += l.Au_mass_our; });
   const pays = vis.payments(); const byMonthPay = {}; pays.forEach(p => { if (p.status === 'Отменена') return; const k = (p.status === 'Поступила' ? p.factDate : p.planDate).slice(0, 7); byMonthPay[k] = byMonthPay[k] || { fact: 0, plan: 0 }; if (p.status === 'Поступила') byMonthPay[k].fact += p.factRub; else byMonthPay[k].plan += p.planRub; });
   const pk = Object.keys(byMonthPay).sort();
   return `${pageHeader({ title: 'Аналитика', titleExtra: stage('after', 'BI — после MVP'), subtitle: 'ELMA хранит первичные данные; полноценную аналитику строит внешняя BI-система. До её подключения — списки, фильтры, итоги карточек и выгрузки.' })}
@@ -3737,7 +3795,7 @@ function viewAnalytics() {
     <div class="panel"><div class="pt"><h2>Выручка по клиентам (стоимость неотменённых контрактов, USD)</h2></div>${barChart(Object.entries(byClient).sort((a, b) => b[1] - a[1]).map(([k, v]) => ({ label: k, value: r2(v / 1e6) })), { fmt: v => fmtNum(v, 1) + ' M' })}<div class="small muted">млн USD; Au и Ag в одной валюте — суммировать допустимо</div></div>
     <div class="panel"><div class="pt"><h2>Поступления денег: план и факт по месяцам, млн ₽</h2></div>${barChart(pk.map(k => k.slice(5) + '.' + k.slice(2, 4)), { series: [{ name: 'поступило', color: '#1e9e63', values: pk.map(k => r2(byMonthPay[k].fact / 1e6)) }, { name: 'план', color: '#c5ccd8', values: pk.map(k => r2(byMonthPay[k].plan / 1e6)) }], fmt: v => fmtNum(v, 0) })}<div class="legend"><span><i style="background:#1e9e63"></i>поступило (факт)</span><span><i style="background:#c5ccd8"></i>планируется (по ориентировочному курсу)</span></div></div>
     <div class="panel"><div class="pt"><h2>Использование лимитов</h2></div>${hBars(lims.map(l => ({ label: l.name, value: limitUsed(l), max: limitInstalled(l), text: `${fmtKg(limitUsed(l))} из ${fmtKg(limitInstalled(l))} · ${fmtPct(limitPct(l), 1)}` })))}</div>
-    <div class="panel"><div class="pt"><h2>Сроки и выход переработки по переработчикам</h2></div>${table({ id: 'anproc', compact: true, rows: Object.entries(byProc).map(([p, v]) => ({ p, ...v })), cols: [{ key: 'p', label: 'Переработчик', val: r => r.p }, { key: 'n', label: 'Партий завершено', num: true, val: r => r.n }, { key: 'd', label: 'Ср. срок прибытие → завершение, дн.', num: true, val: r => fmtNum(r.days / r.n, 1) }, { key: 'y', label: 'Выход Au к нашей химии', num: true, val: r => fmtPct(r.yAu / r.mAu * 100) }, { key: 'c', label: 'Стоимость услуг', num: true, render: r => fmtRub(r2(r.cost)) }] })}</div>
+    <div class="panel"><div class="pt"><h2>Сроки и выход переработки по переработчикам</h2></div>${table({ id: 'anproc', compact: true, rows: Object.entries(byProc).map(([p, v]) => ({ p, ...v })), cols: [{ key: 'p', label: 'Переработчик', val: r => r.p }, { key: 'n', label: 'Партий завершено', num: true, val: r => r.n }, { key: 'd', label: 'Ср. срок прибытие → завершение, дн.', num: true, val: r => fmtNum(r.days / r.n, 1) }, { key: 'y', label: 'Выход Au к нашей химии', num: true, val: r => fmtPct(r.yAu / r.mAu * 100) }] })}</div>
   </div>
   <div class="panel"><div class="pt"><h2>Расхождения химии: наша vs переработчика</h2><span class="muted small">партии, по которым внесены показатели переработчика</span></div>${table({ id: 'anchem', compact: true, rows: lots, rowHref: r => H.lot(r.id), cols: [{ key: 'id', label: 'Партия', val: r => r.id }, { key: 'proc', label: 'Переработчик', val: r => procName(shipment(r.shipmentId).procId) }, { key: 'au', label: 'Au: наша / переработчика, %', num: true, val: r => `${fmtPct(r.Au_conc_our)} / ${fmtPct(r.Au_conc_proc)}` }, { key: 'dau', label: 'Δ Au, п.п.', num: true, sortVal: r => r.Au_conc_proc - r.Au_conc_our, render: r => { const d = r2(r.Au_conc_proc - r.Au_conc_our); return `<span class="${Math.abs(d) > DB.arbThresholds[0].value ? 'neg' : ''}">${fmtNum(d, 2)}</span>`; } }, { key: 'ag', label: 'Ag: наша / переработчика, %', num: true, val: r => `${fmtPct(r.Ag_conc_our)} / ${fmtPct(r.Ag_conc_proc)}` }, { key: 'dag', label: 'Δ Ag, п.п.', num: true, sortVal: r => r.Ag_conc_proc - r.Ag_conc_our, render: r => { const d = r2(r.Ag_conc_proc - r.Ag_conc_our); return `<span class="${Math.abs(d) > DB.arbThresholds[1].value ? 'neg' : ''}">${fmtNum(d, 2)}</span>`; } }, { key: 'arb', label: 'Арбитраж', render: r => r.arbitrationRequired ? '<span class="badge amber">требуется</span>' : '—' }, { key: 'src', label: 'Источник итоговых', val: r => r.finalConfirmed ? sourceName(r.finalSource) : '—' }], defaultSort: { key: 'dau', dir: 'asc' } })}</div>
   <div class="panel"><div class="pt"><h2>Сверка документов и транзакций</h2>${stage('proto')}</div>${(() => { const probs = []; DB.salesContracts.filter(c => c.status !== 'Отменена' && !DB.transactions.some(t => t.contractId === c.id)).forEach(c => probs.push(`Контракт ${c.id} без транзакции`)); DB.salesContracts.filter(c => c.status !== 'Отменена' && locById(c.pickupLocId).type === 'processor' && !c.limitId).forEach(c => probs.push(`Контракт ${refLink('contract', c.id)} с аффинажного завода без ссылки на лимит`)); DB.transactions.filter(t => t.type === 'Корректировка').forEach(t => probs.push(`Ручная корректировка ${t.id} на ${refLink('account', t.accountId, accountName(account(t.accountId)))}: ${fmtKg(t.qty)} — ${esc(t.comment)}`)); DB.accruals.filter(a => a.status === 'Исполнено' && !DB.transactions.some(t => t.accrualId === a.id) && a.factMass !== 0).forEach(a => probs.push(`Начисление ${a.id} исполнено без транзакции`)); return probs.length ? `<ul class="att">${probs.map(p => `<li><span class="dot grey"></span><span>${p}</span></li>`).join('')}</ul>` : '<div class="muted">Расхождений нет</div>'; })()}</div>`;
@@ -3905,20 +3963,22 @@ function formProcContract(c) {
   const isNew = !c;
   openForm({ title: isNew ? 'Создать договор переработки' : 'Редактировать договор ' + c.no, tag: stage('mvp1'), wide: true,
     note: isNew ? '<div class="note info">Договор создаётся в статусе «Проект». Затем добавляются условия и правила начисления; переход в «Действует» проверяет их полноту (А26) и отсутствие пересечений периода (А25).</div>' : (c.status === 'Действует' ? '<div class="note warn">В статусе «Действует» условия и правила не редактируются — изменение оформляется новым договором (5.5). Здесь доступны реквизиты и объём.</div>' : ''),
-    fields: [{ name: 'no', label: 'Номер договора', type: 'text', value: c ? c.no : '', required: true }, { name: 'signed', label: 'Дата заключения', type: 'date', value: c ? c.signed || '' : DB.today }, { name: 'assetId', label: 'Собственник', type: 'select', options: optAssets(), value: c ? c.assetId : undefined, required: true, readonly: !isNew }, { name: 'procId', label: 'Переработчик', type: 'select', options: optProcs(), value: c ? c.procId : undefined, required: true }, { name: 'productId', label: 'Тип продукции', type: 'select', options: DB.productTypes.filter(p => p.stage === 'полуфабрикат').map(p => ({ value: p.id, label: p.name })), value: c ? c.productId : 'PT-DORE', required: true }, { name: 'dateFrom', label: 'Действует с', type: 'date', value: c ? c.dateFrom : '2027-01-01', required: true }, { name: 'dateTo', label: 'Действует по', type: 'date', value: c ? c.dateTo : '2027-12-31', required: true }, { name: 'acceptLagDays', label: 'Лаг приёмки, календарных дней', type: 'number', step: '1', value: c ? acceptLagOf(c) : 2, hint: 'плановая дата приёмки = прибытие + лаг' }, { name: 'file', label: 'Файл договора', type: 'text', value: c ? c.file : 'Договор переработки.pdf' }, { name: 'volumeAu', label: 'Объём Au по договору, г (только для АЗ)', type: 'number', step: '0.1', value: c ? c.volumeAu : null }, { name: 'volumeAg', label: 'Объём Ag по договору, г', type: 'number', step: '0.1', value: c ? c.volumeAg : null }, { name: 'comment', label: 'Комментарий', type: 'textarea', value: c ? c.comment : '', full: true }],
+    fields: [{ name: 'no', label: 'Номер договора', type: 'text', value: c ? c.no : '', required: true }, { name: 'signed', label: 'Дата заключения', type: 'date', value: c ? c.signed || '' : DB.today }, { name: 'assetId', label: 'Собственник', type: 'select', options: optAssets(), value: c ? c.assetId : undefined, required: true, readonly: !isNew }, { name: 'procId', label: 'Переработчик', type: 'select', options: optProcs(), value: c ? c.procId : undefined, required: true }, { name: 'productId', label: 'Тип продукции', type: 'select', options: DB.productTypes.filter(p => p.stage === 'полуфабрикат').map(p => ({ value: p.id, label: p.name })), value: c ? c.productId : 'PT-DORE', required: true }, { name: 'dateFrom', label: 'Действует с', type: 'date', value: c ? c.dateFrom : '2027-01-01', required: true }, { name: 'dateTo', label: 'Действует по', type: 'date', value: c ? c.dateTo : '2027-12-31', required: true }, { name: 'acceptLagDays', label: 'Лаг приёмки, календарных дней', type: 'number', step: '1', value: c ? acceptLagOf(c) : 2, hint: 'плановая дата приёмки = прибытие + лаг' }, { name: 'file', label: 'Файл договора', type: 'file', value: c ? c.file : 'Договор переработки.pdf' }, { name: 'comment', label: 'Комментарий', type: 'textarea', value: c ? c.comment : '', full: true }],
     submit: v => { if (v.dateTo < v.dateFrom) throw new Error('Дата окончания раньше даты начала.'); if (isNew) { const nc = createProcContract(v); toast('Договор создан в статусе «Проект»', 'ok'); setTimeout(() => go(H.procContract(nc.id)), 0); } else { const { assetId, ...rest } = v; Object.assign(c, rest); toast('Сохранено', 'ok'); } } });
 }
 function formCondition(c, cond) {
-  openForm({ title: (cond ? 'Изменить условие: ' : 'Добавить условие в договор ') + (cond ? cond.name : c.no), tag: stage('mvp1'), wide: true,
-    note: '<div class="note info">Условие — один диапазон химии партии: концентрации «от–до» по каждому металлу, извлечение и тариф. Диапазоны условий одного договора не пересекаются (А26).</div>',
-    fields: [{ name: 'name', label: 'Наименование в договоре', type: 'text', value: cond ? cond.name : 'Категория ' + (contractConditions(c.id).length + 1), required: true }, { name: 'order', label: 'Порядок', type: 'number', value: cond ? cond.order : contractConditions(c.id).length + 1 }, { name: 'Au_from', label: 'Au: концентрация от, %', type: 'number', step: '0.01', value: cond ? cond.Au_from : 0, required: true }, { name: 'Au_to', label: 'Au: концентрация до, %', type: 'number', step: '0.01', value: cond ? cond.Au_to : 29.99, required: true }, { name: 'Ag_from', label: 'Ag: от, %', type: 'number', step: '0.01', value: cond ? cond.Ag_from : 0, required: true }, { name: 'Ag_to', label: 'Ag: до, %', type: 'number', step: '0.01', value: cond ? cond.Ag_to : 100, required: true }, { name: 'Au_extr', label: 'Извлечение Au, %', type: 'number', step: '0.01', value: cond ? cond.Au_extr : 99.0, required: true }, { name: 'Ag_extr', label: 'Извлечение Ag, %', type: 'number', step: '0.01', value: cond ? cond.Ag_extr : 95.0, required: true }, { name: 'Au_tariff', label: 'Тариф Au, ₽/г', type: 'number', step: '0.01', value: cond ? cond.Au_tariff : 24, required: true }, { name: 'Ag_tariff', label: 'Тариф Ag, ₽/г', type: 'number', step: '0.01', value: cond ? cond.Ag_tariff : 1.6, required: true }],
-    submit: v => { if (cond) { Object.assign(cond, v); toast('Условие сохранено', 'ok'); } else { addCondition(c, v); toast('Условие добавлено', 'ok'); } } });
+  const metals = productType(c.productId).metals || METALS;
+  openForm({ title: (cond ? 'Изменить строку извлечения: ' : 'Добавить строку извлечения в договор ') + c.no, tag: stage('mvp1'),
+    note: '<div class="note info">Одна строка таблицы извлечения из договора: металл, содержание в сырье «от–до» и процент извлечения. По каждому металлу таблица своя; диапазоны одного металла не пересекаются (А26). Партия возьмёт строку, в диапазон которой попадает содержание по нашей химии.</div>',
+    fields: [{ name: 'metal', label: 'Металл', type: 'select', options: opt(metals), value: cond ? cond.metal : metals[0], required: true }, { name: 'extr', label: 'Извлечение, %', type: 'number', step: '0.001', value: cond ? cond.extr : 99.5, required: true }, { name: 'from', label: 'Содержание в сырье от, %', type: 'number', step: '0.01', value: cond ? cond.from : 0, required: true }, { name: 'to', label: 'Содержание в сырье до, %', type: 'number', step: '0.01', value: cond ? cond.to : 100, required: true }],
+    live: v => { if (v.metal == null || v.from == null || v.to == null) return ''; const clash = contractConditions(c.id).find(x => (!cond || x.id !== cond.id) && x.metal === v.metal && x.from <= v.to && v.from <= x.to); return clash ? `<span class="neg">Пересекается со строкой ${v.metal} ${clash.from}–${clash.to} % → ${fmtPct(clash.extr)}</span>` : `<div class="lr"><span>Пример: в партии 100 кг ${v.metal} по нашей химии</span><b>плановый выход ${v.extr != null ? fmtKg(r1(100000 * v.extr / 100)) : '—'}</b></div>`; },
+    submit: v => { const data = { metal: v.metal, from: v.from, to: v.to, extr: v.extr }; if (cond) { checkExtrRow(c, data, cond.id); Object.assign(cond, data); toast('Строка сохранена', 'ok'); } else { addCondition(c, data); toast('Строка добавлена', 'ok'); } } });
 }
 function formRule(c, rule) {
   openForm({ title: (rule ? 'Изменить правило начисления' : 'Добавить правило начисления в ') + (rule ? '' : c.no), tag: stage('mvp1'),
-    note: '<div class="note info">Правило — одно начисление по одному металлу: предварительное (доля через N рабочих дней) или финальное (остаток до итогового выхода). Финальное по металлу ровно одно; сумма долей предварительных меньше 100 % (А26).</div>',
-    fields: [{ name: 'metal', label: 'Металл', type: 'select', options: optMetals(), value: rule ? rule.metal : 'Au', required: true }, { name: 'type', label: 'Тип', type: 'select', options: [{ value: 'prelim', label: 'предварительное' }, { value: 'final', label: 'финальное' }], value: rule ? rule.type : 'prelim', required: true }, { name: 'seq', label: 'Порядковый номер в пределах металла', type: 'number', value: rule ? rule.seq : 1, required: true }, { name: 'days', label: 'Срок, рабочих дней от приёмки', type: 'number', value: rule ? rule.days : 5, required: true }, { name: 'share', label: 'Доля, % (только предварительное)', type: 'number', step: '0.01', value: rule ? rule.share : 80 }],
-    submit: v => { const data = { ...v, share: v.type === 'final' ? null : v.share }; if (rule) { Object.assign(rule, data); toast('Правило сохранено', 'ok'); } else { addRule(c, data); toast('Правило добавлено', 'ok'); } } });
+    note: '<div class="note info">Правило — одно начисление по одному металлу: предварительное (доля от массы металла по нашей химии через N дней) или финальное (остаток до итогового выхода). Срок — в рабочих или календарных днях от приёмки. «Готовая продукция» заполняется, только если для неё срок особый (например, сплав золотой); пусто — правило для любой. В каждом наборе финальное по металлу ровно одно; сумма долей предварительных меньше 100 % (А26).</div>',
+    fields: [{ name: 'metal', label: 'Металл', type: 'select', options: optMetals(), value: rule ? rule.metal : 'Au', required: true }, { name: 'type', label: 'Тип', type: 'select', options: [{ value: 'prelim', label: 'предварительное' }, { value: 'final', label: 'финальное' }], value: rule ? rule.type : 'prelim', required: true }, { name: 'seq', label: 'Порядковый номер в пределах металла', type: 'number', value: rule ? rule.seq : 1, required: true }, { name: 'days', label: 'Срок, дней от приёмки', type: 'number', value: rule ? rule.days : 5, required: true }, { name: 'dayUnit', label: 'Дни', type: 'select', options: [{ value: 'work', label: 'рабочие' }, { value: 'cal', label: 'календарные' }], value: rule ? rule.dayUnit || 'work' : 'work', required: true }, { name: 'outputProductId', label: 'Готовая продукция', type: 'select', options: [{ value: '', label: 'любая' }, ...DB.productTypes.filter(p => p.stage === 'готовая продукция').map(p => ({ value: p.id, label: p.name }))], value: rule ? rule.outputProductId || '' : '', hint: 'заполняется, если срок зависит от вида продукции' }, { name: 'share', label: 'Доля, % (только предварительное)', type: 'number', step: '0.01', value: rule ? rule.share : 80 }],
+    submit: v => { const data = { ...v, share: v.type === 'final' ? null : v.share, dayUnit: v.dayUnit || 'work', outputProductId: v.outputProductId || null }; if (rule) { Object.assign(rule, data); toast('Правило сохранено', 'ok'); } else { addRule(c, data); toast('Правило добавлено', 'ok'); } } });
 }
 
 /* ---------- сделка / контракт / оплата / перемещение / лимит ---------- */
@@ -3962,8 +4022,18 @@ function formEditLimit(l) {
 
 /* ---------- удаление ---------- */
 const DELETE_WHAT = { shipment: 'отгрузку', deal: 'сделку', contract: 'контракт', transfer: 'перемещение', accrual: 'начисление', payment: 'оплату', adjustment: 'корректировку лимита', correction: 'корректировку остатка', procContract: 'договор' };
+function deleteCascade(kind, id) { // что удалится вместе с записью (v1.9.4)
+  const n = (k, one, many) => k ? `${k} ${k === 1 ? one : many}` : null; let parts = [];
+  if (kind === 'shipment') { const ls = DB.lots.filter(l => l.shipmentId === id); parts = [n(specsOf(id).length, 'спецификация', 'спецификаций'), n(ls.length, 'партия', 'партий'), n(DB.accruals.filter(a => a.shipmentId === id).length, 'начисление', 'начислений'), n(DB.transactions.filter(t => t.lotId && t.lotId.startsWith(id + '/')).length, 'проводка', 'проводок')]; }
+  if (kind === 'deal') { const cs = dealContracts(id, true).map(c => c.id); parts = [n(cs.length, 'контракт', 'контрактов'), n(DB.payments.filter(p => p.dealId === id).length, 'оплата', 'оплат'), n(DB.transactions.filter(t => cs.includes(t.contractId)).length, 'проводка', 'проводок')]; }
+  if (kind === 'contract') parts = [n(DB.payments.filter(p => p.contractId === id).length, 'оплата', 'оплат'), n(DB.transactions.filter(t => t.contractId === id).length, 'проводка', 'проводок')];
+  if (kind === 'transfer') parts = [n(DB.transactions.filter(t => t.transferId === id).length, 'проводка', 'проводок')];
+  if (kind === 'procContract') parts = [n(contractConditions(id).length, 'строка извлечения', 'строк извлечения'), n(contractRules(id).length, 'правило начисления', 'правил начисления')];
+  parts = parts.filter(Boolean);
+  return parts.length ? 'Вместе с записью будут удалены: ' + parts.join(', ') + '. ' : 'Связанных записей нет. ';
+}
 function askDelete(kind, id, after) {
-  confirmDialog(`Удалить ${DELETE_WHAT[kind]} ${id}?`, 'Удаление необратимо. По ТЗ (3.3.7) удалить можно только отменённую запись: транзакций и расхода лимита у неё уже нет. Удаляет администратор.', () => { try { deleteDocument(kind, id); persist(); toast('Запись удалена', 'ok'); if (after) go(after); else render(); } catch (e) { toast(e.message, 'err', 7000); } }, 'Удалить');
+  confirmDialog(`Удалить ${DELETE_WHAT[kind]} ${id}?`, deleteCascade(kind, id) + 'Удаление необратимо. По ТЗ (3.3.7) удалить можно только отменённую запись: транзакций и расхода лимита у неё уже нет. Удаляет администратор.', () => { try { deleteDocument(kind, id); persist(); toast('Запись удалена', 'ok'); if (after) go(after); else render(); } catch (e) { toast(e.message, 'err', 7000); } }, 'Удалить');
 }
 
 /* ---------- справочники: поля и формы ---------- */
@@ -4074,7 +4144,7 @@ function autoTasks(kind, rec) {
       if (rec.status === 'Действует' && limitPct(rec) >= 80) add(`Лимит использован на ${limitPct(rec)} %: получить корректировку или новую лицензию`, 'addAdj', null, limitRemaining(rec) < 0);
       break;
     case 'procContract':
-      if (rec.status === 'Проект') { const errs = checkContractRules(rec.id); add(errs.length ? 'Дополнить условия и правила начисления' : 'Перевести договор в «Действует»', errs.length ? 'addCondition' : 'activateProcContract'); }
+      if (rec.status === 'Проект') { const errs = checkContractRules(rec.id); add(errs.length ? 'Дополнить таблицу извлечения и правила начисления' : 'Перевести договор в «Действует»', errs.length ? 'addCondition' : 'activateProcContract'); }
       if (rec.status === 'Действует' && daysBetween(today, rec.dateTo) <= 45) add(`Договор заканчивается ${fmtD(rec.dateTo)}: подготовить новый`, null, rec.dateTo);
       break;
     case 'account':
@@ -4148,7 +4218,7 @@ const REMOTE = { url: '', auto: true, state: 'off', lastSync: null, error: null,
 const SHEET_NAMES = {
   groups: 'Группы активов', assets: 'Активы', processors: 'Переработчики', carriers: 'Перевозчики', locations: 'Локации', metals: 'Металлы', productTypes: 'Типы продукции', clients: 'Клиенты', users: 'Пользователи',
   deliveryTerms: 'Сроки доставки', arbThresholds: 'Пороги арбитража', calendar: 'Календарь',
-  procContracts: 'Договоры переработки', conditions: 'Условия переработки', rules: 'Правила начислений',
+  procContracts: 'Договоры переработки', conditions: 'Таблица извлечения', rules: 'Правила начислений',
   shipments: 'Отгрузки', lots: 'Лоты', accruals: 'Начисления',
   deals: 'Сделки', salesContracts: 'Контракты продажи', payments: 'Оплаты',
   accounts: 'Аффинажные счета', transactions: 'Транзакции по счетам', transfers: 'Перемещения', limits: 'Лимиты', limitAdjustments: 'Корректировки лимитов',
@@ -4444,22 +4514,22 @@ const ARCH_TABLES = [
   { key: 'lists', name: 'Списки значений', sec: 'refs', stage: 'mvp1', single: true, desc: 'Перечисления для полей-выборов (статусы, типы, формы продажи…). В ELMA365 — поля типа «Категория».', fields: [{ k: 'name', l: 'Список', t: 'str', key: true }, { k: 'values', l: 'Значения', t: 'text', key: true }] },
 
   /* ---------- переработка ---------- */
-  { key: 'procContracts', name: 'Договоры переработки', sec: 'proc', stage: 'mvp1', desc: 'Собственник × переработчик × тип продукции × период. Содержат условия и правила начислений.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'no', l: 'Номер договора', t: 'str' }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Проект · Действует · Завершён', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productId', l: 'Тип продукции', t: 'ref', ref: 'productTypes', key: true }, { k: 'signed', l: 'Дата подписания', t: 'date' }, { k: 'dateFrom', l: 'Действует с', t: 'date', key: true }, { k: 'dateTo', l: 'Действует по', t: 'date', key: true }, { k: 'acceptLagDays', l: 'Лаг приёмки, к.д.', t: 'num' }, { k: 'volumeAu', l: 'Объём по договору Au, г', t: 'num' }, { k: 'volumeAg', l: 'Объём по договору Ag, г', t: 'num' }, { k: 'file', l: 'Файл договора', t: 'file' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }, { k: 'comment', l: 'Комментарий', t: 'text' }] },
-  { key: 'conditions', name: 'Условия переработки', sec: 'proc', stage: 'mvp1', desc: 'Категории сырья по диапазонам концентраций: извлечение и тариф по каждому металлу.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'contractId', l: 'Договор переработки', t: 'ref', ref: 'procContracts', key: true }, { k: 'name', l: 'Название категории', t: 'str', key: true }, { k: 'order', l: 'Порядок проверки', t: 'num' }, { k: 'Au_from', l: 'Au от, %', t: 'pct', key: true }, { k: 'Au_to', l: 'Au до, %', t: 'pct' }, { k: 'Ag_from', l: 'Ag от, %', t: 'pct' }, { k: 'Ag_to', l: 'Ag до, %', t: 'pct' }, { k: 'Au_extr', l: 'Извлечение Au, %', t: 'pct', key: true }, { k: 'Ag_extr', l: 'Извлечение Ag, %', t: 'pct' }, { k: 'Au_tariff', l: 'Тариф Au, ₽/г', t: 'money' }, { k: 'Ag_tariff', l: 'Тариф Ag, ₽/г', t: 'money' }] },
-  { key: 'rules', name: 'Правила начислений', sec: 'proc', stage: 'mvp1', desc: 'График начисления металла на счёт: доля и срок (р.д.) после приёмки в переработку; ровно одно финальное правило на металл.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'contractId', l: 'Договор переработки', t: 'ref', ref: 'procContracts', key: true }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'prelim · final', key: true }, { k: 'seq', l: 'Очерёдность', t: 'num' }, { k: 'days', l: 'Срок, р.д.', t: 'num', key: true }, { k: 'share', l: 'Доля, %', t: 'pct', key: true }] },
+  { key: 'procContracts', name: 'Договоры переработки', sec: 'proc', stage: 'mvp1', desc: 'Собственник × переработчик × тип продукции × период. Содержат условия и правила начислений.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'no', l: 'Номер договора', t: 'str' }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Проект · Действует · Завершён', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productId', l: 'Тип продукции', t: 'ref', ref: 'productTypes', key: true }, { k: 'signed', l: 'Дата подписания', t: 'date' }, { k: 'dateFrom', l: 'Действует с', t: 'date', key: true }, { k: 'dateTo', l: 'Действует по', t: 'date', key: true }, { k: 'acceptLagDays', l: 'Лаг приёмки, к.д.', t: 'num' }, { k: 'file', l: 'Файл договора', t: 'file' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }, { k: 'comment', l: 'Комментарий', t: 'text' }] },
+  { key: 'conditions', name: 'Таблица извлечения', sec: 'proc', stage: 'mvp1', desc: 'Извлечение по договору: по каждому металлу отдельно диапазон содержания в сырье и процент извлечения. Строка подбирается по нашей химии партии.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'contractId', l: 'Договор переработки', t: 'ref', ref: 'procContracts', key: true }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'from', l: 'Содержание от, %', t: 'pct', key: true }, { k: 'to', l: 'Содержание до, %', t: 'pct', key: true }, { k: 'extr', l: 'Извлечение, %', t: 'pct', key: true }] },
+  { key: 'rules', name: 'Правила начислений', sec: 'proc', stage: 'mvp1', desc: 'График начисления металла на счёт: доля от массы по нашей химии и срок (рабочие или календарные дни) после приёмки в переработку; ровно одно финальное правило на металл в каждом наборе. Набор — общий или для конкретного вида готовой продукции.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'contractId', l: 'Договор переработки', t: 'ref', ref: 'procContracts', key: true }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'prelim · final', key: true }, { k: 'seq', l: 'Очерёдность', t: 'num' }, { k: 'days', l: 'Срок, дней', t: 'num', key: true }, { k: 'dayUnit', l: 'Дни', t: 'enum', vals: 'work (рабочие) · cal (календарные)', key: true }, { k: 'outputProductId', l: 'Готовая продукция (пусто — любая)', t: 'ref', ref: 'productTypes' }, { k: 'share', l: 'Доля от массы по нашей химии, %', t: 'pct', key: true }] },
   { key: 'shipments', name: 'Отгрузки МПФ', sec: 'proc', stage: 'mvp1', desc: 'Физическая отправка сырья (или с промежуточного передела) переработчику. Собственника у отгрузки нет — он задаётся в каждой партии; в одной отгрузке могут быть партии разных собственников и несколько спецификаций.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Отправлена · Прибыла · В переработке · Завершена переработка · Отмена отправки', key: true }, { k: 'groupId', l: 'Группа собственников (от отправителя)', t: 'ref', ref: 'groups' }, { k: 'fromLocId', l: 'Откуда', t: 'ref', ref: 'locations', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productId', l: 'Тип продукции', t: 'ref', ref: 'productTypes', key: true }, { k: 'outputProductId', l: 'Выходной продукт', t: 'ref', ref: 'productTypes' }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'sentPlan', l: 'Отправка план', t: 'date' }, { k: 'sentFact', l: 'Отправка факт', t: 'date', key: true }, { k: 'arrPlan', l: 'Прибытие план', t: 'date' }, { k: 'arrFact', l: 'Прибытие факт', t: 'date' }, { k: 'acceptPlan', l: 'Приёмка в переработку план', t: 'date' }, { k: 'acceptFact', l: 'Приёмка факт', t: 'date', key: true }, { k: 'endPlan', l: 'Завершение переработки план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'docs', l: 'Документы', t: 'list' }, { k: 'managerId', l: 'Ответственный', t: 'ref', ref: 'users' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
-  { key: 'lots', name: 'Партии', sec: 'proc', stage: 'mvp1', desc: 'Единица учёта внутри отгрузки: спецификация × собственник. Своя химия (наша, переработчика, арбитраж, итог), плановый и итоговый выход, свой договор переработки. Спецификация на нескольких собственников = несколько партий с одинаковыми реквизитами и долями в %.', fields: [{ k: 'id', l: 'Номер (отгрузка/№)', t: 'id', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments', key: true }, { k: 'assetId', l: 'Собственник партии', t: 'ref', ref: 'assets', key: true }, { k: 'specNo', l: '№ спецификации (документ ГОКа)', t: 'str', key: true }, { k: 'shareAu', l: 'Доля собственника в спецификации Au, %', t: 'num' }, { k: 'shareAg', l: 'Доля собственника в спецификации Ag, %', t: 'num' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'как у отгрузки', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num', key: true }, { k: 'procContractId', l: 'Договор переработки (по собственнику партии, фиксируется при приёмке)', t: 'ref', ref: 'procContracts', key: true }, { k: 'condPlanId', l: 'Условие (план, по нашей химии)', t: 'ref', ref: 'conditions', key: true }, { k: 'condFinalId', l: 'Условие (итог)', t: 'ref', ref: 'conditions' }, { k: 'finalConfirmed', l: 'Итог подтверждён', t: 'bool', key: true }, { k: 'finalSource', l: 'Источник итога', t: 'enum', vals: 'our · proc · arb' }, { k: 'arbitrationRequired', l: 'Требуется арбитраж', t: 'bool' }, { k: 'processingCost', l: 'Стоимость переработки, ₽', t: 'money' }, { k: 'endPlan', l: 'Завершение план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'specOur', l: 'Наша спецификация', t: 'file' }, { k: 'specProc', l: 'Спецификация приёмки', t: 'file' }, { k: 'specArb', l: 'Заключение арбитража', t: 'file' }, { k: 'docs', l: 'Документы по партии', t: 'list' }, { k: 'confirmedBy', l: 'Кто подтвердил итог', t: 'ref', ref: 'users' }, { k: 'confirmedAt', l: 'Когда подтверждён', t: 'date' }, ...LOT_METAL_FIELDS(), { k: 'outputProductId', l: 'Выходной продукт', t: 'ref', ref: 'productTypes' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
+  { key: 'lots', name: 'Партии', sec: 'proc', stage: 'mvp1', desc: 'Единица учёта внутри отгрузки: спецификация × собственник. Своя химия (наша, переработчика, арбитраж, итог), плановый и итоговый выход, свой договор переработки. Спецификация на нескольких собственников = несколько партий с одинаковыми реквизитами и долями в %.', fields: [{ k: 'id', l: 'Номер (отгрузка/№)', t: 'id', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments', key: true }, { k: 'assetId', l: 'Собственник партии', t: 'ref', ref: 'assets', key: true }, { k: 'specNo', l: '№ спецификации (документ ГОКа)', t: 'str', key: true }, { k: 'shareAu', l: 'Доля собственника в спецификации Au, %', t: 'num' }, { k: 'shareAg', l: 'Доля собственника в спецификации Ag, %', t: 'num' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'как у отгрузки', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num', key: true }, { k: 'procContractId', l: 'Договор переработки (по собственнику партии, фиксируется при приёмке)', t: 'ref', ref: 'procContracts', key: true }, { k: 'extrPlan', l: 'Извлечение по договору: Au %, Ag % (по нашей химии)', t: 'calc', key: true }, { k: 'finalConfirmed', l: 'Итог подтверждён', t: 'bool', key: true }, { k: 'finalSource', l: 'Источник итога', t: 'enum', vals: 'our · proc · arb' }, { k: 'arbitrationRequired', l: 'Требуется арбитраж', t: 'bool' }, { k: 'endPlan', l: 'Завершение план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'specOur', l: 'Наша спецификация', t: 'file' }, { k: 'specProc', l: 'Спецификация приёмки', t: 'file' }, { k: 'specArb', l: 'Заключение арбитража', t: 'file' }, { k: 'docs', l: 'Документы по партии', t: 'list' }, { k: 'confirmedBy', l: 'Кто подтвердил итог', t: 'ref', ref: 'users' }, { k: 'confirmedAt', l: 'Когда подтверждён', t: 'date' }, ...LOT_METAL_FIELDS(), { k: 'outputProductId', l: 'Выходной продукт', t: 'ref', ref: 'productTypes' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
   { key: 'accruals', name: 'Начисления', sec: 'proc', stage: 'mvp1', desc: 'Плановые и фактические начисления металла на аффинажный счёт по партии и правилу; исполненное начисление порождает транзакцию.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'lotId', l: 'Партия', t: 'ref', ref: 'lots', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments' }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'prelim · final', key: true }, { k: 'seq', l: 'Очерёдность', t: 'num' }, { k: 'ruleId', l: 'Правило', t: 'ref', ref: 'rules' }, { k: 'accountId', l: 'Аффинажный счёт', t: 'ref', ref: 'accounts', key: true }, { k: 'planDate', l: 'Дата план', t: 'date', key: true }, { k: 'planMass', l: 'Масса план, г', t: 'num', key: true }, { k: 'calcMass', l: 'Расчётная масса (итог − предв.), г', t: 'num' }, { k: 'factDate', l: 'Дата факт', t: 'date' }, { k: 'factMass', l: 'Масса факт, г', t: 'num', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Ждёт итоговых показателей · Исполнено · Отменено', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets' }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors' }, { k: 'comment', l: 'Комментарий', t: 'text' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets' }] },
 
   /* ---------- реализация ---------- */
   { key: 'deals', name: 'Сделки', sec: 'sales', stage: 'mvp1', desc: 'Коммерческие условия продажи одному покупателю: котировка, дисконт, курс, логистика, оплата. Агрегирует контракты продажи.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Предварительная · Исполняется · Завершена · Отменена', key: true }, { k: 'clientId', l: 'Покупатель', t: 'ref', ref: 'clients', key: true }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'saleForm', l: 'Форма продажи', t: 'enum', vals: 'с НДС · без НДС · экспорт' }, { k: 'priceBasis', l: 'База цены', t: 'enum', vals: 'за грамм ХЧ · за грамм лигатуры', key: true }, { k: 'currency', l: 'Валюта', t: 'enum', vals: 'RUB · USD · EUR' }, { k: 'exchangeQuote', l: 'Биржевая котировка, $/oz', t: 'money', key: true }, { k: 'discount', l: 'Дисконт/премия, %', t: 'pct' }, { k: 'quote', l: 'Котировка сделки, $/oz', t: 'money', key: true }, { k: 'rate', l: 'Курс ₽/$', t: 'num' }, { k: 'pickupLocId', l: 'Место отгрузки', t: 'ref', ref: 'locations', key: true }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'logistics', l: 'Чья логистика', t: 'enum', vals: 'our · buyer' }, { k: 'consigneeId', l: 'Грузополучатель', t: 'ref', ref: 'clients' }, { k: 'payTerms', l: 'Условия оплаты', t: 'enum', vals: 'полная предоплата · частичная · постоплата' }, { k: 'combinedBar', l: 'Сборный слиток', t: 'bool' }, { k: 'concludedDate', l: 'Дата заключения', t: 'date', key: true }, { k: 'completedDate', l: 'Дата завершения', t: 'date' }, { k: 'managerId', l: 'Менеджер', t: 'ref', ref: 'users' }, { k: 'groupIds', l: 'Группы собственников (вычисл.)', t: 'list', ref: 'groups' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'comment', l: 'Комментарий', t: 'text' }] },
-  { key: 'salesContracts', name: 'Контракты продажи', sec: 'sales', stage: 'mvp1', desc: 'Продажа металла одного собственника в рамках сделки: списывает металл со счёта и расходует лимит в момент создания.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'dealId', l: 'Сделка', t: 'ref', ref: 'deals', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Заключён · Передан · Получен · Завершена · Отменена', key: true }, { k: 'assetId', l: 'Собственник-продавец', t: 'ref', ref: 'assets', key: true }, { k: 'accountId', l: 'Счёт-источник', t: 'ref', ref: 'accounts', key: true }, { k: 'limitId', l: 'Лимит (расход)', t: 'ref', ref: 'limits', key: true }, { k: 'procContractId', l: 'Договор переработки (объём)', t: 'ref', ref: 'procContracts' }, { k: 'origins', l: 'Строки по происхождению: происхождение · масса ХЧ (деньги — пропорционально массе)', t: 'table', ref: 'assets', key: true }, { k: 'date', l: 'Дата контракта', t: 'date', key: true }, { k: 'mass', l: 'Масса ХЧ, г', t: 'num', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num' }, { k: 'fineness', l: 'Проба', t: 'num' }, { k: 'quote', l: 'Котировка, $/oz', t: 'money' }, { k: 'exchangeQuote', l: 'Биржевая котировка', t: 'money' }, { k: 'discount', l: 'Дисконт, %', t: 'pct' }, { k: 'rate', l: 'Курс ₽/$', t: 'num' }, { k: 'pickupLocId', l: 'Место отгрузки', t: 'ref', ref: 'locations' }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'logistics', l: 'Чья логистика', t: 'enum' }, { k: 'consigneeId', l: 'Грузополучатель', t: 'ref', ref: 'clients' }, { k: 'payTerms', l: 'Условия оплаты', t: 'enum' }, { k: 'transferDate', l: 'Передано перевозчику', t: 'date' }, { k: 'receivedDate', l: 'Получено покупателем', t: 'date' }, { k: 'giisReported', l: 'Отчёт в ГИИС подан', t: 'date' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets' }] },
+  { key: 'salesContracts', name: 'Контракты продажи', sec: 'sales', stage: 'mvp1', desc: 'Продажа металла одного собственника в рамках сделки: списывает металл со счёта и расходует лимит в момент создания.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'dealId', l: 'Сделка', t: 'ref', ref: 'deals', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Заключён · Передан · Получен · Завершена · Отменена', key: true }, { k: 'assetId', l: 'Собственник-продавец', t: 'ref', ref: 'assets', key: true }, { k: 'accountId', l: 'Счёт-источник', t: 'ref', ref: 'accounts', key: true }, { k: 'limitId', l: 'Лимит (расход)', t: 'ref', ref: 'limits', key: true }, { k: 'origins', l: 'Строки по происхождению: происхождение · масса ХЧ (деньги — пропорционально массе)', t: 'table', ref: 'assets', key: true }, { k: 'date', l: 'Дата контракта', t: 'date', key: true }, { k: 'mass', l: 'Масса ХЧ, г', t: 'num', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num' }, { k: 'fineness', l: 'Проба', t: 'num' }, { k: 'quote', l: 'Котировка, $/oz', t: 'money' }, { k: 'exchangeQuote', l: 'Биржевая котировка', t: 'money' }, { k: 'discount', l: 'Дисконт, %', t: 'pct' }, { k: 'rate', l: 'Курс ₽/$', t: 'num' }, { k: 'pickupLocId', l: 'Место отгрузки', t: 'ref', ref: 'locations' }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'logistics', l: 'Чья логистика', t: 'enum' }, { k: 'consigneeId', l: 'Грузополучатель', t: 'ref', ref: 'clients' }, { k: 'payTerms', l: 'Условия оплаты', t: 'enum' }, { k: 'transferDate', l: 'Передано перевозчику', t: 'date' }, { k: 'receivedDate', l: 'Получено покупателем', t: 'date' }, { k: 'giisReported', l: 'Отчёт в ГИИС подан', t: 'date' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets' }] },
   { key: 'payments', name: 'Оплаты', sec: 'sales', stage: 'mvp1', desc: 'Плановые и фактические платежи по контракту; покрытие в USD считается по курсу на дату оплаты.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'contractId', l: 'Контракт', t: 'ref', ref: 'salesContracts', key: true }, { k: 'dealId', l: 'Сделка', t: 'ref', ref: 'deals' }, { k: 'type', l: 'Тип платежа', t: 'enum', vals: 'аванс · окончательный · полная оплата', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Поступила · Отменена', key: true }, { k: 'planDate', l: 'Дата план', t: 'date', key: true }, { k: 'planUSD', l: 'Сумма план, USD', t: 'money', key: true }, { k: 'planRub', l: 'Сумма план, ₽', t: 'money' }, { k: 'factDate', l: 'Дата факт', t: 'date' }, { k: 'factRub', l: 'Поступило, ₽', t: 'money', key: true }, { k: 'payRate', l: 'Курс на дату оплаты', t: 'num' }, { k: 'rfmReported', l: 'Отчёт в Росфинмониторинг', t: 'date' }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'comment', l: 'Комментарий', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
 
   /* ---------- учёт металла ---------- */
   { key: 'accounts', name: 'Аффинажные счета', sec: 'acc', stage: 'mvp1', desc: 'Счёт = собственник × НДС / без НДС × локация (переработчик) × металл. «Без НДС» — собственный металл (происхождение = собственник), «с НДС» — покупной. Остаток — вычисляемый (сумма транзакций).', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'type', l: 'Тип счёта', t: 'enum', vals: 'asset · processor · carrier', key: true }, { k: 'locId', l: 'Локация', t: 'ref', ref: 'locations', key: true }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'vat', l: 'НДС', t: 'enum', vals: 'без НДС · с НДС', key: true }, { k: 'balance', l: 'Остаток, г (вычисл.)', t: 'num', key: true }, { k: 'key', l: 'Ключ уникальности', t: 'str' }] },
   { key: 'transactions', name: 'Транзакции по счетам', sec: 'acc', stage: 'mvp1', desc: 'Движение по счёту. Ровно одно основание: начисление, партия (передел), контракт, перемещение — или корректировка без основания.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'accountId', l: 'Счёт', t: 'ref', ref: 'accounts', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'Начисление · Списание · Корректировка', key: true }, { k: 'qty', l: 'Количество, г (±)', t: 'num', key: true }, { k: 'date', l: 'Дата', t: 'date', key: true }, { k: 'accrualId', l: 'Основание: начисление', t: 'ref', ref: 'accruals', key: true }, { k: 'lotId', l: 'Основание: партия', t: 'ref', ref: 'lots' }, { k: 'contractId', l: 'Основание: контракт', t: 'ref', ref: 'salesContracts', key: true }, { k: 'transferId', l: 'Основание: перемещение', t: 'ref', ref: 'transfers' }, { k: 'comment', l: 'Комментарий', t: 'text' }, { k: 'createdAt', l: 'Создано', t: 'dt' }, { k: 'author', l: 'Автор', t: 'ref', ref: 'users' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets' }] },
-  { key: 'transfers', name: 'Перемещения', sec: 'acc', stage: 'mvp2', desc: 'Перенос металла между локациями одного собственника (завод → склад перевозчика → завод); пара транзакций списание/зачисление.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Проведено · Отменено', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'fromLocId', l: 'Откуда', t: 'ref', ref: 'locations', key: true }, { k: 'toLocId', l: 'Куда', t: 'ref', ref: 'locations', key: true }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'date', l: 'Дата', t: 'date', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num' }, ...METAL_FIELDS('mass', 'масса ХЧ, г'), ...METAL_FIELDS('fineness', 'проба'), ...METAL_FIELDS('limitId', 'лимит (при вывозе с завода)').map(f => ({ ...f, t: 'ref', ref: 'limits' })), ...METAL_FIELDS('procContractId', 'договор переработки').map(f => ({ ...f, t: 'ref', ref: 'procContracts' })), { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'comment', l: 'Комментарий', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
+  { key: 'transfers', name: 'Перемещения', sec: 'acc', stage: 'mvp2', desc: 'Перенос металла между локациями одного собственника (завод → склад перевозчика → завод); пара транзакций списание/зачисление.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Проведено · Отменено', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'fromLocId', l: 'Откуда', t: 'ref', ref: 'locations', key: true }, { k: 'toLocId', l: 'Куда', t: 'ref', ref: 'locations', key: true }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'date', l: 'Дата', t: 'date', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num' }, ...METAL_FIELDS('mass', 'масса ХЧ, г'), ...METAL_FIELDS('fineness', 'проба'), ...METAL_FIELDS('limitId', 'лимит (при вывозе с завода)').map(f => ({ ...f, t: 'ref', ref: 'limits' })), { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'comment', l: 'Комментарий', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
   { key: 'limits', name: 'Лимиты (лицензии)', sec: 'acc', stage: 'mvp1', desc: 'Разрешённый объём продажи металла собственником за период. Считается в лигатурной массе. Остаток = объём + корректировки − расход контрактов и перемещений (по лигатуре).', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'name', l: 'Название', t: 'str', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Действует · Архив', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'dateFrom', l: 'Период с', t: 'date', key: true }, { k: 'dateTo', l: 'Период по', t: 'date' }, { k: 'volume', l: 'Объём (лигатура), г', t: 'num', key: true }, { k: 'doc', l: 'Документ (лицензия)', t: 'file' }, { k: 'appId', l: 'Заявка на лицензию', t: 'ref', ref: 'licenseApps' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
   { key: 'limitAdjustments', name: 'Корректировки лимитов', sec: 'acc', stage: 'mvp1', desc: 'Увеличение/уменьшение лимита по письму или дополнению к лицензии.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'limitId', l: 'Лимит', t: 'ref', ref: 'limits', key: true }, { k: 'qty', l: 'Количество, г (±)', t: 'num', key: true }, { k: 'date', l: 'Дата', t: 'date', key: true }, { k: 'doc', l: 'Документ', t: 'file' }, { k: 'comment', l: 'Основание', t: 'text' }, { k: 'author', l: 'Автор', t: 'ref', ref: 'users' }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets' }] },
   { key: 'reconciliations', name: 'Акты сверки', sec: 'acc', stage: 'proto', desc: 'Ежемесячная сверка нашего остатка на счёте переработчика с выпиской завода.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'accountId', l: 'Счёт', t: 'ref', ref: 'accounts', key: true }, { k: 'period', l: 'Месяц', t: 'str', key: true }, { k: 'ourBalance', l: 'Наш остаток, г', t: 'num', key: true }, { k: 'plantBalance', l: 'Остаток по заводу, г', t: 'num', key: true }, { k: 'diff', l: 'Расхождение, г', t: 'num', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Сверено · Расхождение', key: true }, { k: 'date', l: 'Дата акта', t: 'date' }, { k: 'doc', l: 'Документ', t: 'file' }, { k: 'comment', l: 'Комментарий', t: 'text' }, { k: 'author', l: 'Автор', t: 'ref', ref: 'users' }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets' }, { k: 'groupId', l: 'Группа', t: 'ref', ref: 'groups' }] },
@@ -4760,6 +4830,24 @@ function viewMetalPlan() {
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.4', items: [
+    'Договор переработки упрощён: вместо «категорий» — таблица извлечения по каждому металлу отдельно (содержание в сырье от–до → извлечение, %), как в самих договорах. Строка подбирается по нашей химии партии',
+    'Тариф и стоимость переработки убраны из договора, партий и аналитики',
+    'Объём договора переработки убран вместе с его контролем в контрактах продажи и перемещениях',
+    'Файл договора прикрепляется через скрепку, как файл спецификации',
+    'Форма спецификации: по каждому собственнику показан договор, действующий на ожидаемую дату приёмки',
+    'Счета с НДС и без НДС: прогноз начислений показывается только на счёте своей категории; ручное начисление и перенос начислений при смене переработчика попадают на счёт НДС-категории партии',
+    'Удаление записи администратором: в подтверждении показано, что удалится вместе с ней (партии, начисления, проводки, оплаты)',
+    'Плановое извлечение партии до приёмки берётся из договора, действующего на ожидаемую дату приёмки (как и прогноз начислений)',
+  ] },
+  { v: '1.9.3', items: [
+    'Правила начисления в договоре переработки: срок задаётся в рабочих или календарных днях (календарные — как в договорах с Уралэлектромедью)',
+    'Правило начисления можно задать для конкретного вида готовой продукции (аффинированный металл / сплав золотой). У партии до приёмки выбирается вид готовой продукции; если для него в договоре есть свои правила — применяются они, иначе общие',
+    'Предварительное начисление считается как доля от массы металла по нашей химии (как в договорах: «не менее 95 % по данным заказчика»), а не от планового выхода после извлечения. Финальное по-прежнему доводит до итогового выхода',
+    'Договор переработки: действие «Создать копию договора» — новый проект с теми же условиями и правилами, чтобы завести изменённые условия посреди года новым договором',
+    'Изменение отгрузки больше не сбрасывает вид готовой продукции партий, если переработчик не менялся',
+    'Демо: в договорах на концентрат сроки в календарных днях; в части договоров на доре — особые сроки для сплава золотого',
+  ] },
   { v: '1.9.2', items: [
     'Аффинажный счёт на площадке актива теперь привязан к конкретной площадке: если металл собственника перемещён на площадку другого актива, для него заводится отдельный счёт (собственник тот же, локация другая)',
   ] },
@@ -5073,8 +5161,9 @@ function runAction(act, r, el) {
     case 'procChem': return formChem(lot(id), 'proc');
     case 'arbChem': return formChem(lot(id), 'arb');
     case 'confirmFinal': return formConfirmFinal(lot(id));
-    case 'unconfirm': return confirmDialog('Снять подтверждение итоговых показателей?', 'Итоговый разрез, источник, итоговое условие, стоимость переработки и расчётные массы финальных начислений будут очищены.', () => wrap(() => { unconfirmFinal(lot(id)); toast('Подтверждение снято', 'ok'); }));
+    case 'unconfirm': return confirmDialog('Снять подтверждение итоговых показателей?', 'Итоговый разрез, источник и расчётные массы финальных начислений будут очищены.', () => wrap(() => { unconfirmFinal(lot(id)); toast('Подтверждение снято', 'ok'); }));
     case 'editOurChem': return formEditOurChem(lot(id));
+    case 'lotOutput': return formLotOutput(lot(id));
     case 'execAccrual': return formExecAccrual(accrual(id));
     case 'cancelAccrual': return reasonForm('Отменить начисление ' + id, 'Отменяется плановое начисление, которое не придёт отдельно.', reason => wrap(() => { cancelAccrual(accrual(id), reason); toast('Начисление отменено', 'ok'); }), 'Комментарий');
     case 'revertAccrual': return confirmDialog('Вернуть начисление в «Планируется»?', 'Действие администратора: транзакция начисления удаляется проведением (А8), остаток счёта пересчитывается; партия и отгрузка при необходимости возвращаются в «В переработке».', () => wrap(() => { revertAccrual(accrual(id)); logEvent('accrual', id, 'Возвращено в «Планируется» администратором'); toast('Начисление возвращено в «Планируется»', 'ok'); }));
@@ -5120,6 +5209,7 @@ function runAction(act, r, el) {
     case 'editProcContract': return formProcContract(procContract(id));
     case 'activateProcContract': return wrap(() => { activateProcContract(procContract(id)); toast('Договор действует', 'ok'); });
     case 'finishProcContract': return confirmDialog('Завершить договор?', 'Новые партии договор подбирать не будут; ссылки прежних партий сохраняются.', () => wrap(() => { procContract(id).status = 'Завершён'; toast('Договор завершён', 'ok'); }));
+    case 'copyProcContract': return wrap(() => { const nc = copyProcContract(procContract(id)); toast('Создана копия в статусе «Проект». Укажите номер и период; у прежнего договора поставьте дату окончания — периоды действующих договоров не должны пересекаться.', 'ok', 9000); setTimeout(() => go(H.procContract(nc.id)), 0); });
     case 'deleteProcContract': return askDelete('procContract', id, '#/proc-contracts');
     case 'addCondition': return formCondition(procContract(id), null);
     case 'editCondition': return formCondition(procContract(id), byId('conditions', el.dataset.id));
