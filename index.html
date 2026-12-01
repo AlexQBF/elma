@@ -920,6 +920,35 @@ function reconcileTxs(basisField, basisId, wanted) {
 function findProcContract(assetId, procId, productId, dateIso) {
   return DB.procContracts.find(c => c.assetId === assetId && c.procId === procId && c.productId === productId && c.status === 'Действует' && c.dateFrom <= dateIso && c.dateTo >= dateIso) || null;
 }
+/* v1.9.5: договор для ПЛАНА (до приёмки). Если на дату приёмки действующего договора нет — условия берутся из последнего договора
+   той же связки собственник × переработчик × тип продукции: сроки и извлечение год к году почти не меняются, для плана этого достаточно.
+   На приёмку это не влияет — там нужен договор, действующий на дату (findProcContract). */
+function planProcContract(assetId, procId, productId, dateIso) {
+  const exact = findProcContract(assetId, procId, productId, dateIso); if (exact) return { c: exact, exact: true };
+  const all = DB.procContracts.filter(c => c.assetId === assetId && c.procId === procId && c.productId === productId && (c.status === 'Действует' || c.status === 'Завершён'));
+  if (!all.length) return null;
+  const before = all.filter(c => c.dateTo < dateIso).sort((a, b) => b.dateTo.localeCompare(a.dateTo))[0];
+  return { c: before || all.slice().sort((a, b) => a.dateFrom.localeCompare(b.dateFrom))[0], exact: false };
+}
+/* плановое извлечение и плановый выход ещё не принятых партий — всегда по текущему состоянию договоров */
+function syncPlanExtr() {
+  DB.lots.forEach(l => { if (!['Планируется', 'Отправлена', 'Прибыла'].includes(l.status)) return; const sh = shipment(l.shipmentId); if (!sh) return;
+    const pc = planProcContract(l.assetId, sh.procId, sh.productId, lotContractDate(sh)); const ex = pc ? pickExtr(pc.c.id, chemOf(l, 'our')) : null;
+    if (JSON.stringify(ex) !== JSON.stringify(l.extrPlan || null)) { l.extrPlan = ex; calcPlannedYield(l); } });
+}
+/* чего не хватает плану: партии, посчитанные по последнему договору, и партии без единого договора */
+function planGaps(filter) {
+  const byLast = [], none = [];
+  DB.shipments.filter(sh => ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status) && (!filter || filter(sh))).forEach(sh => { const d = expectedAccept(sh); if (!d) return;
+    DB.lots.filter(l => l.shipmentId === sh.id && l.status !== 'Отмена отправки').forEach(l => { const pc = planProcContract(l.assetId, sh.procId, sh.productId, d); if (!pc) none.push({ l, sh, d }); else if (!pc.exact) byLast.push({ l, sh, d, c: pc.c }); }); });
+  return { byLast, none };
+}
+function planGapsNote(filter) {
+  const g = planGaps(filter); let out = '';
+  if (g.byLast.length) out += `<div class="note info small" style="margin-top:10px"><b>План по последнему договору.</b> На ожидаемую дату приёмки действующего договора нет, сроки и извлечение взяты из последнего договора с этим заводом: ${g.byLast.map(x => `${refLink('lot', x.l.id)} (${esc(assetName(x.l.assetId))}, приёмка ${fmtD(x.d)}) — ${refLink('procContract', x.c.id, x.c.no)}`).join('; ')}. Небольшое расхождение с будущим договором для плана не критично; принять партию можно будет только при действующем договоре.</div>`;
+  if (g.none.length) out += `<div class="note warn small" style="margin-top:10px"><b>Не вошли в план: нет ни одного договора.</b> У собственника ещё не было договора с этим заводом на этот тип сырья, условия взять неоткуда: ${g.none.map(x => `${refLink('lot', x.l.id)} (${esc(assetName(x.l.assetId))} → ${esc(procName(x.sh.procId))}, приёмка ${fmtD(x.d)})`).join('; ')}.</div>`;
+  return out;
+}
 function contractConditions(cid) { return DB.conditions.filter(c => c.contractId === cid).sort((a, b) => a.metal.localeCompare(b.metal) || b.from - a.from); }
 /* v1.9.4: вместо «категорий» — таблица извлечения договора: по каждому металлу отдельно «содержание от–до → извлечение, %».
    Строка подбирается по химии партии; тарифа и стоимости переработки в модели больше нет */
@@ -976,7 +1005,7 @@ function calcPlannedYield(lotObj) {
 function shipAssets(sh) { return [...new Set(DB.lots.filter(l => l.shipmentId === sh.id && l.status !== 'Отмена отправки').map(l => l.assetId))]; }
 function shipAssetNames(sh) { const a = shipAssets(sh); return a.length ? a.map(assetName).join(', ') : '—'; }
 function shipAssetsAll(sh) { return [...new Set(DB.lots.filter(l => l.shipmentId === sh.id).map(l => l.assetId))]; }
-function lotContract(l, dateIso) { const sh = shipment(l.shipmentId); return l.procContractId ? procContract(l.procContractId) : findProcContract(l.assetId, sh.procId, sh.productId, dateIso || sh.acceptFact || sh.arrFact || sh.sentFact || DB.today); }
+function lotContract(l, dateIso) { const sh = shipment(l.shipmentId); if (l.procContractId) return procContract(l.procContractId); const pc = planProcContract(l.assetId, sh.procId, sh.productId, dateIso || sh.acceptFact || sh.arrFact || sh.sentFact || DB.today); return pc ? pc.c : null; }   // v1.9.5: до приёмки — договор для плана
 function defaultLotAsset(sh) { const from = locById(sh.fromLocId); if (from && from.ownerAsset) return from.ownerAsset; const prev = DB.lots.filter(l => l.shipmentId === sh.id).pop(); if (prev) return prev.assetId; const g = sh.groupId; const a = DB.assets.find(x => x.groupId === g); return a ? a.id : DB.assets[0].id; }
 function specsOf(shId) { const by = {}; DB.lots.filter(l => l.shipmentId === shId).forEach(l => { const k = l.specNo || l.specOur || '—'; (by[k] = by[k] || []).push(l); }); return Object.entries(by).map(([specNo, lots]) => ({ specNo, lots, file: lots[0].specOur })); }
 function postLot(lotObj) {
@@ -1186,7 +1215,8 @@ function forecastAccruals(filter) {
     const acc0 = expectedAccept(sh); if (!acc0) return;
     const procLoc = locOfProcessor(sh.procId); if (!procLoc) return;
     DB.lots.filter(l => l.shipmentId === sh.id && l.status !== 'Отмена отправки').forEach(l => {
-      const contract = findProcContract(l.assetId, sh.procId, sh.productId, acc0); if (!contract) return;
+      const pc = planProcContract(l.assetId, sh.procId, sh.productId, acc0); if (!pc) return;
+      const contract = pc.c;
       const cond = pickExtr(contract.id, chemOf(l, 'our')); if (!cond) return;
       const rules = rulesFor(contract.id, l.outputProductId);
       rules.forEach(rule => {
@@ -1195,7 +1225,7 @@ function forecastAccruals(filter) {
         const prel = rules.filter(r => r.metal === rule.metal && r.type === 'prelim');
         const planMass = rule.type === 'prelim' ? prelimPlanMass(l, rule) : r1(yieldPlan - sum(prel, r => prelimPlanMass(l, r)));
         const acc = findAccountByLoc(l.assetId, procLoc.id, rule.metal, isVat(l.assetId, l.sourceId));
-        out.push({ id: `ПРОГ ${l.id} ${rule.metal}${rule.type === 'prelim' ? '-' + rule.seq : '-ф'}`, forecast: true, lotId: l.id, shipmentId: sh.id, assetId: l.assetId, procId: sh.procId, locId: procLoc.id, sourceId: l.sourceId || ownSource(l.assetId).id, metal: rule.metal, type: rule.type, seq: rule.seq, accountId: acc ? acc.id : null, planDate: ruleDate(acc0, rule), planMass, calcMass: null, factDate: null, factMass: null, status: 'Прогноз', acceptDate: acc0, shipStatus: sh.status });
+        out.push({ id: `ПРОГ ${l.id} ${rule.metal}${rule.type === 'prelim' ? '-' + rule.seq : '-ф'}`, forecast: true, lotId: l.id, shipmentId: sh.id, assetId: l.assetId, procId: sh.procId, locId: procLoc.id, sourceId: l.sourceId || ownSource(l.assetId).id, metal: rule.metal, type: rule.type, seq: rule.seq, accountId: acc ? acc.id : null, planDate: ruleDate(acc0, rule), planMass, calcMass: null, factDate: null, factMass: null, status: 'Прогноз', acceptDate: acc0, shipStatus: sh.status, contractId: contract.id, byLast: !pc.exact });
       });
     });
   });
@@ -1229,8 +1259,8 @@ function addLot(sh, chem) {
   if (!sh.groupId) sh.groupId = l.groupId;
   METALS.forEach(m => { l[m + '_conc_our'] = chem[m + '_conc']; l[m + '_mass_our'] = r1(chem[m + '_mass'] != null ? chem[m + '_mass'] : chem.ligMass * chem[m + '_conc'] / 100); ['proc', 'arb', 'final'].forEach(c => { l[m + '_conc_' + c] = null; l[m + '_mass_' + c] = null; l[m + '_yield_' + c] = null; }); l[m + '_yield_plan'] = null; });
   // плановое извлечение — по договору, действующему на дату приёмки (факт или ожидаемая)
-  const c = findProcContract(assetId, sh.procId, sh.productId, lotContractDate(sh));
-  if (c) { l.extrPlan = pickExtr(c.id, chemOf(l, 'our')); if (isAccepted(sh)) l.procContractId = c.id; }
+  const pc = planProcContract(assetId, sh.procId, sh.productId, lotContractDate(sh)), c = pc && pc.c;
+  if (c) { l.extrPlan = pickExtr(c.id, chemOf(l, 'our')); if (isAccepted(sh) && pc.exact) l.procContractId = c.id; }
   calcPlannedYield(l);
   DB.lots.push(l);
   postLot(l);
@@ -1269,7 +1299,7 @@ function cancelShipment(sh, reason) {
 function updateLotChem(l, chem, reason) { // процесс «Изменить» (А38) для нашей химии
   if (chem.ligMass != null) l.ligMass = chem.ligMass;
   METALS.forEach(m => { if (chem[m + '_conc'] != null) l[m + '_conc_our'] = chem[m + '_conc']; if (chem[m + '_mass'] != null) l[m + '_mass_our'] = chem[m + '_mass']; else if (chem[m + '_conc'] != null || chem.ligMass != null) l[m + '_mass_our'] = r1(l.ligMass * l[m + '_conc_our'] / 100); });
-  { const sh0 = shipment(l.shipmentId); const c = ACCEPTED_STATUSES.includes(l.status) && l.procContractId ? procContract(l.procContractId) : findProcContract(l.assetId, sh0.procId, sh0.productId, lotContractDate(sh0)); if (c) { const ex = pickExtr(c.id, chemOf(l, 'our')); if (ex || !ACCEPTED_STATUSES.includes(l.status)) l.extrPlan = ex; } }   // строка извлечения перевыбирается по новой химии
+  { const sh0 = shipment(l.shipmentId); const c = ACCEPTED_STATUSES.includes(l.status) && l.procContractId ? procContract(l.procContractId) : (planProcContract(l.assetId, sh0.procId, sh0.productId, lotContractDate(sh0)) || {}).c; if (c) { const ex = pickExtr(c.id, chemOf(l, 'our')); if (ex || !ACCEPTED_STATUSES.includes(l.status)) l.extrPlan = ex; } }   // строка извлечения перевыбирается по новой химии
   calcPlannedYield(l);
   checkArbitration(l);
   postLot(l);
@@ -2258,9 +2288,9 @@ function applyTheme() { document.body.classList.toggle('theme-elma', UI.theme ==
 const isElma = () => UI.theme === 'elma';
 
 /* ---------- хранение ---------- */
-function persist() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ db: DB, seq: SEQ, saved: new Date().toISOString() })); } catch (e) { } try { if (typeof schedulePush === 'function') schedulePush(); } catch (e) { } }
+function persist() { try { syncPlanExtr(); } catch (e) { } try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ db: DB, seq: SEQ, saved: new Date().toISOString() })); } catch (e) { } try { if (typeof schedulePush === 'function') schedulePush(); } catch (e) { } }
 function restore() {
-  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; migrate193(); migrate194(); return true; } catch (e) { return false; }
+  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; migrate193(); migrate194(); try { syncPlanExtr(); } catch (e) { } return true; } catch (e) { return false; }
 }
 /* v1.9.3: данные, сохранённые версиями 1.9.0–1.9.2 — добавить «Сплав золотой» и пересчитать плановые предварительные начисления на новую базу (доля от массы по нашей химии) */
 function migrate193() {
@@ -2681,8 +2711,8 @@ function forecastCols(opts = {}) {
   ];
 }
 function forecastPanel(fc, sh, compact) {
-  if (!fc.length) return sh && lotsOf(sh.id).length ? `<div class="panel"><div class="pt"><h2>Прогноз начислений</h2></div><div class="muted small">Прогноз не построен: нет действующего договора переработки или условия под химию партий на ожидаемую дату приёмки.</div></div>` : '';
-  return `<div class="panel"><div class="pt"><h2>Прогноз начислений</h2><span class="badge grey">до приёмки</span><span class="muted small">по правилам договора от ожидаемой даты приёмки ${fmtD(fc[0].acceptDate)}; при приёмке заменяется плановыми начислениями</span></div>${table({ id: 'shfc', compact: true, cols: forecastCols({ withLot: true, withAsset: true, withOrigin: true }), rows: fc, totals: true, defaultSort: { key: 'planDate', dir: 'asc' } })}</div>`;
+  if (!fc.length) return sh && lotsOf(sh.id).length ? `<div class="panel"><div class="pt"><h2>Прогноз начислений</h2></div><div class="muted small">Прогноз не построен: у собственника нет ни одного договора с этим переработчиком на этот тип сырья либо в таблице извлечения нет строки под химию партий.</div>${planGapsNote(x => x.id === sh.id)}</div>` : '';
+  return `<div class="panel"><div class="pt"><h2>Прогноз начислений</h2><span class="badge grey">до приёмки</span><span class="muted small">по правилам договора от ожидаемой даты приёмки ${fmtD(fc[0].acceptDate)}${fc.some(f => f.byLast) ? ' (по последнему договору)' : ''}; при приёмке заменяется плановыми начислениями</span></div>${table({ id: 'shfc', compact: true, cols: forecastCols({ withLot: true, withAsset: true, withOrigin: true }), rows: fc, totals: true, defaultSort: { key: 'planDate', dir: 'asc' } })}${sh ? planGapsNote(x => x.id === sh.id) : ''}</div>`;
 }
 function specsPanel(sh, lots) {
   const specs = specsOf(sh.id).filter(sp => sp.lots.some(l => l.status !== 'Отмена отправки'));
@@ -2850,12 +2880,12 @@ function formAddSpec(sh) {
         const au = o.gAu || 0, ag = o.gAg || 0;
         const l = o.lig || 0;
         const cDate = lotContractDate(sh);
-        const c = findProcContract(o.assetId, sh.procId, sh.productId, cDate);
+        const pc = planProcContract(o.assetId, sh.procId, sh.productId, cDate), c = pc && pc.c;
         const cond = c ? pickExtr(c.id, { Au_conc: v.Au_conc, Ag_conc: v.Ag_conc }) : null;
         const src = source(resolveSource(o.assetId, o.sourceId));
         const hAu = cond ? r1(au * (cond.Au || 0) / 100) : null, hAg = cond ? r1(ag * (cond.Ag || 0) / 100) : null; hcAu += hAu || 0; hcAg += hAg || 0;
         const pct = g => l ? r2(g / l * 100) + ' %' : '—';
-                const contractCell = c ? `<span title="договор, действующий на дату приёмки ${fmtD(cDate)}">${esc(c.no)}</span>${cond ? '' : `<div class="muted small"><span class="warn">в таблице извлечения нет строки по ${extrMissing(c.id, { Au_conc: v.Au_conc, Ag_conc: v.Ag_conc }).join(', ')}</span></div>`}` : `<span class="neg" title="Приёмка будет заблокирована (А5)">нет договора на ${fmtD(cDate)}</span>`;
+                const contractCell = c ? `<span title="${pc.exact ? 'договор, действующий на дату приёмки ' + fmtD(cDate) : 'на дату приёмки ' + fmtD(cDate) + ' действующего договора нет — для плана взят последний'}">${esc(c.no)}</span>${pc.exact ? '' : `<div class="muted small">для плана: последний договор; на ${fmtD(cDate)} договора ещё нет</div>`}${cond ? '' : `<div class="muted small"><span class="warn">в таблице извлечения нет строки по ${extrMissing(c.id, { Au_conc: v.Au_conc, Ag_conc: v.Ag_conc }).join(', ')}</span></div>`}` : `<span class="neg" title="Приёмка будет заблокирована (А5)">нет договора на ${fmtD(cDate)}</span>`;
         return `<tr><td><b>${esc(assetName(o.assetId))}</b>${src && src.id !== o.assetId ? `<div class="muted small">от: ${esc(src.name)} · с НДС</div>` : ''}</td><td class="num">${fmtKg(l)}</td><td class="num">${pct(au)}</td><td class="num">${pct(ag)}</td><td class="num"><b>${hAu != null ? fmtKg(hAu) : '—'}</b></td><td class="num"><b>${hAg != null ? fmtKg(hAg) : '—'}</b></td><td>${contractCell}</td></tr>`;
       }).join('');
       const warn = [dup ? `Спецификация ${esc(dup.specNo)} в этой отгрузке уже есть (партий: ${dup.lots.length}) — проверьте номер.` : '', dupRow ? 'Две строки с одним собственником и происхождением — объедините их.' : ''].filter(Boolean);
@@ -3083,7 +3113,7 @@ function viewAccruals() {
     cols: accrualCols({ withLot: true, withAsset: true }), rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER,
     kanban: { statuses: ['Планируется', 'Исполнено', 'Отменено'], status: r => r.status, card: r => `<div class="kt"><span>${esc(r.id)} ${metalTag(r.metal)}</span><span class="muted">${fmtD(r.planDate)}</span></div><div class="km">${r.type === 'prelim' ? 'предварительное' : 'финальное'} · ${fmtKg(r.factMass != null ? r.factMass : r.calcMass != null ? r.calcMass : r.planMass)}<br>${esc(r.lotId)} · ${esc(assetName(r.assetId))}</div>` },
     note: `<div class="note info small">Календарь по плановой дате и фильтр «Ожидает итоговых показателей» — представления MVP-2; здесь фильтр реализован быстрой кнопкой.</div>`,
-    after: (() => { const fc = forecastAccruals(sh => canSee(sh.groupId)); return fc.length ? `<div class="panel" style="margin-top:14px"><div class="pt"><h2>Прогноз начислений по отгрузкам до приёмки</h2><span class="badge grey">${fc.length} · виртуальные</span><span class="muted small">плановые, отправленные и прибывшие отгрузки: от ожидаемой даты приёмки по правилам действующего договора; в базе не хранятся, при приёмке заменяются плановыми начислениями</span></div>${table({ id: 'accrfc', compact: true, cols: forecastCols({ withLot: true, withAsset: true }), rows: fc, totals: true, defaultSort: { key: 'planDate', dir: 'asc' } })}</div>` : ''; })(),
+    after: (() => { const fc = forecastAccruals(sh => canSee(sh.groupId)); return fc.length ? `<div class="panel" style="margin-top:14px"><div class="pt"><h2>Прогноз начислений по отгрузкам до приёмки</h2><span class="badge grey">${fc.length} · виртуальные</span><span class="muted small">плановые, отправленные и прибывшие отгрузки: от ожидаемой даты приёмки по правилам действующего договора (если его на эту дату ещё нет — последнего); в базе не хранятся, при приёмке заменяются плановыми начислениями</span></div>${table({ id: 'accrfc', compact: true, cols: forecastCols({ withLot: true, withAsset: true }), rows: fc, totals: true, defaultSort: { key: 'planDate', dir: 'asc' } })}${planGapsNote(sh => canSee(sh.groupId))}</div>` : planGapsNote(sh => canSee(sh.groupId)); })(),
   });
 }
 function viewAccrual(id) {
@@ -4825,11 +4855,18 @@ function viewMetalPlan() {
       </tbody></table></div></div>`).join('');
     body = `<div class="panel"><div class="pt"><h2>Сколько сможем продать к дате</h2><span class="muted small">свободно ${startLabel} (с учётом проданного вперёд) + выход нарастающим итогом; красный столбик — продано больше, чем выйдет</span></div><div class="grid2">${charts}</div></div>${tbl}`;
   }
-  return `${pageHeader({ title: 'План выхода металла', subtitle: 'Когда и сколько аффинированного металла выйдет на счета.' })}${toolbar}${kpis}${body}`;
+  return `${pageHeader({ title: 'План выхода металла', subtitle: 'Когда и сколько аффинированного металла выйдет на счета.' })}${toolbar}${kpis}${withForecast ? planGapsNote(sh => canSee(sh.groupId) && isRefinery(sh.procId) && (!assetF || lotsOf(sh.id).some(l => l.assetId === assetF))) : ''}${body}`;
 }
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.5', items: [
+    'План по отгрузкам на будущие даты: если на ожидаемую дату приёмки действующего договора ещё нет, сроки начисления и извлечение берутся из последнего договора этого собственника с этим заводом на этот тип сырья. Когда появится договор на эту дату, план пересчитается по нему',
+    'В «Плане выхода металла», в прогнозе начислений и в карточке отгрузки показано, какие партии посчитаны по последнему договору, а какие не вошли в план, потому что договора с заводом ещё не было',
+    'Форма спецификации: если договор взят как последний, под номером есть пометка',
+    'Приёмка в переработку не изменилась: нужен договор, действующий на дату приёмки',
+    'Плановое извлечение и плановый выход ещё не принятых партий обновляются при изменении договоров',
+  ] },
   { v: '1.9.4', items: [
     'Договор переработки упрощён: вместо «категорий» — таблица извлечения по каждому металлу отдельно (содержание в сырье от–до → извлечение, %), как в самих договорах. Строка подбирается по нашей химии партии',
     'Тариф и стоимость переработки убраны из договора, партий и аналитики',
