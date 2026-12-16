@@ -729,6 +729,7 @@ body.theme-elma .secmenu .ver-foot{margin:22px 16px 10px;font-size:11px;color:#9
 
 /* строки спецификации в форме */
 .fld-html{display:block}
+input.numfmt{font-variant-numeric:tabular-nums;word-spacing:.08em}
 body.theme-elma .form .fld.fld-html{display:block}
 .spec-rows{width:100%;margin:0;table-layout:fixed}
 .spec-rows th:nth-child(1){width:19%}.spec-rows th:nth-child(2){width:21%}.spec-rows th:nth-child(3),.spec-rows th:nth-child(4),.spec-rows th:nth-child(5){width:12%}.spec-rows th:nth-child(6),.spec-rows th:nth-child(7){width:8%}.spec-rows th:nth-child(8){width:34px}
@@ -1742,7 +1743,21 @@ function isAdmin() { return user(DB.currentUserId).role === 'admin'; }
 
 /* ---------- Форматирование ---------- */
 /* поля ввода граммов с разделением разрядов: показываем «14 702,8», читаем и «14702.8», и «14 702,8» */
-function fmtIn(x) { if (x == null || x === '' || isNaN(x)) return ''; const dec = Math.min(2, (String(x).split('.')[1] || '').length); return fmtNum(Number(x), dec); }
+function fmtIn(x) { if (x == null || x === '' || isNaN(x)) return ''; const dec = Math.min(2, (String(x).split('.')[1] || '').length); return fmtNum(Number(x), dec).replace(/\u2009/g, GROUP_SEP); }
+const GROUP_SEP = '\u00a0';   // в полях ввода — обычный неразрывный пробел: тонкий (как в таблицах) в поле почти не виден
+/* v1.9.12: разряды видны прямо во время ввода (10000 → 10 000). Каретка остаётся у той же цифры. */
+function liveGroup(el) {
+  const v = el.value, pos = el.selectionStart == null ? v.length : el.selectionStart;
+  const sig = s => s.replace(/[^\d.,\-−]/g, '');
+  const before = sig(v.slice(0, pos)).length;
+  let t = sig(v); const neg = /^[\-−]/.test(t); t = t.replace(/[\-−]/g, '');
+  const k = t.search(/[.,]/); let int = k < 0 ? t : t.slice(0, k); const frac = k < 0 ? '' : t.slice(k + 1).replace(/[.,]/g, '');
+  int = int.replace(/^0+(?=\d)/, '');
+  const out = (neg ? '−' : '') + int.replace(/\B(?=(\d{3})+(?!\d))/g, GROUP_SEP) + (k < 0 ? '' : ',') + frac;
+  if (out === v) return;
+  el.value = out;
+  if (document.activeElement === el && el.setSelectionRange) { let p = 0, c = 0; while (p < out.length && c < before) { if (/[\d,−]/.test(out[p])) c++; p++; } try { el.setSelectionRange(p, p); } catch (e) { /* поле без каретки */ } }
+}
 function parseIn(str) { if (str == null) return null; const t = String(str).replace(/[\s\u00a0\u202f]/g, '').replace(',', '.').replace('−', '-'); if (t === '') return null; const n = Number(t); return isNaN(n) ? null : n; }
 function fmtNum(x, dec = 0) { if (x == null || isNaN(x)) return '—'; const s = Math.abs(x).toFixed(dec).replace('.', ','); const [i, f] = s.split(','); const ii = i.replace(/\B(?=(\d{3})+(?!\d))/g, ' '); return (x < 0 ? '−' : '') + ii + (f ? ',' + f : ''); }
 function fmtKg(g) { if (g == null) return '—'; if (Math.abs(g) < 0.05) return '0,0 кг'; return fmtNum(Math.round(g) / 1000, 3) + ' кг'; }
@@ -2648,7 +2663,7 @@ function autoField(form, v, name, calc) {
   const el = form.elements[name]; if (!el) return;
   if (!el.dataset.autoWired) { el.dataset.autoWired = '1'; el.addEventListener('input', () => { el.dataset.dirty = el.value === '' ? '' : '1'; }); }
   if (el.dataset.dirty) return;
-  const val = calc(v); el.value = val == null || isNaN(val) ? '' : val; v[name] = val == null || isNaN(val) ? null : val;
+  const val = calc(v); el.value = val == null || isNaN(val) ? '' : (el.classList.contains('numfmt') ? fmtIn(val) : val); v[name] = val == null || isNaN(val) ? null : val;
 }
 /* openForm: универсальная форма с живым пересчётом
    cfg: {title, tag, wide, fields:[{name,label,type,options,value,required,hint,readonly,step,min,max,full}], live(values)->html, submit(values), submitLabel, note} */
@@ -2662,7 +2677,7 @@ function openForm(cfg) {
     const id = 'f_' + f.name;
     let ctl;
     const common = `id="${id}" name="${f.name}" ${f.required ? 'required' : ''} ${f.readonly ? 'readonly' : ''}`;
-    if (f.type === 'grams') ctl = `<input type="text" inputmode="decimal" class="numfmt" ${common} value="${esc(fmtIn(f.value))}" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}>`;
+    if (f.type === 'grams') ctl = `<input type="text" inputmode="decimal" autocomplete="off" class="numfmt" ${common} value="${esc(fmtIn(f.value))}" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}>`;
     else if (f.type === 'file') ctl = `<div class="attach" id="${id}_box"><input type="hidden" id="${id}" name="${f.name}" value="${esc(f.value || '')}"><input type="file" id="${id}_pick" style="display:none"><span class="att-chip ${f.value ? '' : 'empty'}" id="${id}_chip">${ICON_CLIP}<span class="att-name">${f.value ? esc(f.value) : 'файл не прикреплён'}</span></span><button type="button" class="btn sm" data-pick="${id}">${f.value ? 'Заменить' : 'Прикрепить'}</button></div>`;
     else if (f.type === 'select') ctl = `<select ${common}>${(f.options || []).map(o => `<option value="${esc(o.value)}" ${String(o.value) === String(f.value) ? 'selected' : ''} ${o.disabled ? 'disabled' : ''}>${esc(o.label)}</option>`).join('')}</select>`;
     else if (f.type === 'multi') ctl = `<div class="multi" id="${id}">${(f.options || []).map(o => `<label class="mchk"><input type="checkbox" name="${f.name}" value="${esc(o.value)}" ${(f.value || []).includes(o.value) ? 'checked' : ''} ${f.readonly || o.disabled ? 'disabled' : ''}><span>${esc(o.label)}</span></label>`).join('')}</div>`;   // v1.9.6: несколько значений (виды сырья)
@@ -2679,7 +2694,11 @@ function openForm(cfg) {
   const refreshLive = () => { if (!cfg.live) return; try { o.querySelector('#liveBox').innerHTML = cfg.live(values(), form); } catch (e) { o.querySelector('#liveBox').innerHTML = `<span class="neg">${esc(e.message)}</span>`; } };
   /* вложение-имитация: диалог выбора файла открывается, в форму попадает только имя файла */
   form.querySelectorAll('[data-pick]').forEach(b => { const id = b.dataset.pick; const pick = form.querySelector('#' + id + '_pick'); b.onclick = () => pick.click(); pick.onchange = () => { const f = pick.files && pick.files[0]; if (!f) return; form.querySelector('#' + id).value = f.name; const chip = form.querySelector('#' + id + '_chip'); chip.classList.remove('empty'); chip.querySelector('.att-name').textContent = f.name; b.textContent = 'Заменить'; refreshLive(); }; });
-  form.addEventListener('change', e => { const el = e.target; if (el && el.classList && el.classList.contains('numfmt')) { const n = parseIn(el.value); el.value = n == null ? "" : fmtIn(n); } }, true); // разряды после ухода из поля
+  const isNumFld = el => el && el.classList && el.classList.contains('numfmt');
+  form.addEventListener('input', e => { if (isNumFld(e.target) && !e.isComposing) liveGroup(e.target); }, true);   // v1.9.12: разряды во время ввода
+  form.addEventListener('keydown', e => { const el = e.target; if (!isNumFld(el) || el.selectionStart !== el.selectionEnd) return; const p = el.selectionStart, v = el.value;   // Backspace / Delete «сквозь» пробел разряда стирают цифру, а не застревают
+    if (e.key === 'Backspace' && p > 0 && /\s/.test(v[p - 1])) el.setSelectionRange(p - 1, p - 1); else if (e.key === 'Delete' && p < v.length && /\s/.test(v[p])) el.setSelectionRange(p + 1, p + 1); }, true);
+  form.addEventListener('change', e => { const el = e.target; if (isNumFld(el)) { const n = parseIn(el.value); el.value = n == null ? "" : fmtIn(n); } }, true); // после ухода из поля — окончательный вид (не больше двух знаков после запятой)
   form.addEventListener('input', refreshLive); form.addEventListener('change', refreshLive); refreshLive();
   const submit = () => {
     const v = values();
@@ -3051,7 +3070,7 @@ function estimateEditor(initial) {
   const assets = ownerAssets().filter(a => canSee(a.groupId));
   const optA = assets.map(a => `<option value="${a.id}">${esc(a.name + (a.external ? ' — внешний' : ''))}</option>`).join('');
   let seq = 0;
-  const inp = (nm, i, val) => `<input type="text" inputmode="decimal" class="numfmt" name="${nm}_${i}" placeholder="г" value="${val ? esc(fmtIn(val)) : ''}">`;
+  const inp = (nm, i, val) => `<input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="${nm}_${i}" placeholder="г" value="${val ? esc(fmtIn(val)) : ''}">`;
   const rowHtml = r => { const i = ++seq; return `<tr class="est-row" data-row="${i}"><td><select name="ea_${i}" data-v="${r && r.assetId ? esc(r.assetId) : ''}"><option value="">—</option>${optA}</select><div class="small" data-ec="${i}" style="white-space:normal"></div></td><td><select name="esrc_${i}" id="f_esrc_${i}" data-v="${r && r.sourceId ? esc(r.sourceId) : ''}"><option value="">—</option></select></td><td class="num">${inp('eau', i, r && r.Au)}</td><td class="num">${inp('eag', i, r && r.Ag)}</td><td class="num">${inp('elig', i, r && r.lig)}</td><td class="num"><button type="button" class="btn sm icon" data-erm="${i}" title="Убрать строку">×</button></td></tr>`; };
   const html = `<div id="estBlock"><div class="sect" style="margin-bottom:8px">ХЧ металла, примерно</div><table class="tbl compact spec-rows" id="estRows" style="table-layout:fixed"><thead><tr><th style="width:auto">Собственник</th><th style="width:22%">Происхождение</th><th class="num" style="width:16%">Au, г</th><th class="num" style="width:16%">Ag, г</th><th class="num" style="width:17%">Лигатура, г</th><th style="width:44px"></th></tr></thead><tbody>${(initial && initial.length ? initial : [null]).map(rowHtml).join('')}</tbody></table><div style="margin-top:6px"><button type="button" class="btn sm" id="estAdd">+ Добавить строку</button> <span class="muted small">лигатура — необязательно</span></div></div>`;
   const read = form => [...form.querySelectorAll('tr.est-row')].map(tr => { const i = tr.dataset.row; const E = nm => form.elements[nm]; return { i, assetId: E('ea_' + i).value, sourceId: E('esrc_' + i).value || null, Au: parseIn(E('eau_' + i).value), Ag: parseIn(E('eag_' + i).value), lig: parseIn(E('elig_' + i).value) }; });
@@ -3160,9 +3179,9 @@ function formAddSpec(sh) {
   const rowHtml = () => { const i = ++seq; return `<tr class="sp-row" data-row="${i}">
     <td><select name="a_${i}" id="f_a_${i}"><option value="">—</option>${optA}</select></td>
     <td><select name="src_${i}" id="f_src_${i}"><option value="">—</option></select></td>
-    <td class="num"><input type="text" inputmode="decimal" class="numfmt" name="aug_${i}" placeholder="г"></td>
-    <td class="num"><input type="text" inputmode="decimal" class="numfmt" name="agg_${i}" placeholder="г"></td>
-    <td class="num"><input type="text" inputmode="decimal" class="numfmt" name="lig_${i}" placeholder="г"></td>
+    <td class="num"><input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="aug_${i}" placeholder="г"></td>
+    <td class="num"><input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="agg_${i}" placeholder="г"></td>
+    <td class="num"><input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="lig_${i}" placeholder="г"></td>
     <td class="num calc" data-c="au_${i}">—</td>
     <td class="num calc" data-c="ag_${i}">—</td>
     <td class="num"><button type="button" class="btn sm icon" data-rm="${i}" title="Убрать строку">×</button></td></tr>`; };
@@ -3398,11 +3417,11 @@ function formChem(l, cut) {
     fields: [
       { type: 'row', label: 'Золото', cols: '1fr 1fr', fields: [
       { name: 'Au_conc', label: 'Au: концентрация, %', type: 'number', step: '0.01', required: true, value: dAu ? dAu.conc : (cur('Au_conc_' + cut) || l.Au_conc_our), hint: dAu ? `наша химия ${l.Au_conc_our} %` : '' },
-      { name: 'Au_yield', label: 'Au: итоговый выход, г', type: 'number', step: '0.1', required: true, value: dAu ? dAu.yld : (cur('Au_yield_' + cut) || l.Au_yield_plan), hint: dAu ? `плановый выход по нашей химии ${fmtG(l.Au_yield_plan)}` : '' },
+      { name: 'Au_yield', label: 'Au: итоговый выход, г', type: 'grams', step: '0.1', required: true, value: dAu ? dAu.yld : (cur('Au_yield_' + cut) || l.Au_yield_plan), hint: dAu ? `плановый выход по нашей химии ${fmtG(l.Au_yield_plan)}` : '' },
       ] },
       { type: 'row', label: 'Серебро', cols: '1fr 1fr', fields: [
       { name: 'Ag_conc', label: 'Ag: концентрация, %', type: 'number', step: '0.01', required: true, value: dAg ? dAg.conc : (cur('Ag_conc_' + cut) || l.Ag_conc_our), hint: dAg ? `наша химия ${l.Ag_conc_our} %` : '' },
-      { name: 'Ag_yield', label: 'Ag: итоговый выход, г', type: 'number', step: '0.1', required: true, value: dAg ? dAg.yld : (cur('Ag_yield_' + cut) || l.Ag_yield_plan), hint: dAg ? `плановый выход по нашей химии ${fmtG(l.Ag_yield_plan)}` : '' },
+      { name: 'Ag_yield', label: 'Ag: итоговый выход, г', type: 'grams', step: '0.1', required: true, value: dAg ? dAg.yld : (cur('Ag_yield_' + cut) || l.Ag_yield_plan), hint: dAg ? `плановый выход по нашей химии ${fmtG(l.Ag_yield_plan)}` : '' },
       ] },
     ],
     live: v => { const th = DB.arbThresholds; return METALS.map(m => { const d = r2((v[m + '_conc'] || 0) - l[m + '_conc_our']); const bad = Math.abs(d) > th.find(t => t.metal === m).value; return `<div class="lr"><span>${m}: масса по химии ${fmtG(r1(l.ligMass * (v[m + '_conc'] || 0) / 100))}, расхождение с нашей концентрацией</span><b class="${bad ? 'neg' : ''}">${d > 0 ? '+' : ''}${fmtNum(d, 2)} п.п.${bad ? ' — выше порога' : ''}</b></div>`; }).join(''); },
@@ -3439,7 +3458,7 @@ function formEditOurChem(l) {
     note: `<div class="note warn">Ключевые поля документа меняются только через процесс с обязательной причиной. После сохранения партия перепроводится (А4): для отгрузки от промежуточного переработчика списание пересчитывается на новую массу.</div>`,
     fields: [
       { type: 'row', label: 'Лигатура и химия', cols: '1.4fr 1fr 1fr', fields: [
-        { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', value: l.ligMass, required: true },
+        { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', value: l.ligMass, required: true },
         { name: 'Au_conc', label: 'Au, %', type: 'number', step: '0.01', value: l.Au_conc_our, required: true },
         { name: 'Ag_conc', label: 'Ag, %', type: 'number', step: '0.01', value: l.Ag_conc_our, required: true },
       ] },
@@ -3848,7 +3867,7 @@ function formNewDeal() {
 }
 function formAddContract(d) {
   let oSeq = 0;
-  const oRow = () => { const i = ++oSeq; return `<tr class="or-row" data-row="${i}"><td><select name="os_${i}" id="f_os_${i}"><option value="">—</option></select></td><td class="calc" data-c="omn_${i}">—</td><td class="num calc" data-c="oav_${i}">—</td><td class="num"><input type="text" inputmode="decimal" class="numfmt" name="om_${i}" placeholder="г"></td><td class="num calc" data-c="osh_${i}">—</td><td class="num"><button type="button" class="btn sm icon" data-rm="${i}" title="Убрать строку">×</button></td></tr>`; };
+  const oRow = () => { const i = ++oSeq; return `<tr class="or-row" data-row="${i}"><td><select name="os_${i}" id="f_os_${i}"><option value="">—</option></select></td><td class="calc" data-c="omn_${i}">—</td><td class="num calc" data-c="oav_${i}">—</td><td class="num"><input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="om_${i}" placeholder="г"></td><td class="num calc" data-c="osh_${i}">—</td><td class="num"><button type="button" class="btn sm icon" data-rm="${i}" title="Убрать строку">×</button></td></tr>`; };
   const readO = form => [...form.querySelectorAll('tr.or-row')].map(tr => { const i = tr.dataset.row; return { i, sourceId: form.elements['os_' + i].value, mass: parseIn(form.elements['om_' + i].value) }; });
   const setO = (form, key, html) => { const td = form.querySelector(`[data-c="${key}"]`); if (td) td.innerHTML = html; };
   const assets = ownerAssets().filter(a => canSee(a.groupId) && !a.external);
@@ -3860,9 +3879,9 @@ function formAddContract(d) {
       { name: 'assetId', label: 'Продавец (собственник)', type: 'select', options: assets.map(a => ({ value: a.id, label: a.name })), value: defAsset.id, required: true },
       { name: 'pickupLocId', label: 'Место забора', type: 'select', options: DB.locations.filter(l => l.type !== 'asset').concat(DB.locations.filter(l => l.type === 'asset')).map(l => ({ value: l.id, label: l.name })), value: d.pickupLocId, required: true },
       { name: 'date', label: 'Дата контракта', type: 'date', value: DB.today, required: true, max: DB.today, hint: 'дата списания; не позже учётной' },
-      { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', required: true, value: d.metal === 'Au' ? 12002.4 : 20014 },
+      { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', required: true, value: d.metal === 'Au' ? 12002.4 : 20014 },
       { name: 'fineness', label: 'Проба, %', type: 'number', step: '0.01', required: true, value: 99.99, hint: 'чистота аффинированного металла по паспорту завода; 99,99 % по умолчанию' },
-      { name: 'mass', label: 'Масса итоговая (хим. чистая), г', type: 'number', step: '0.1', hint: 'подставлено лигатурная × проба; поправьте по паспорту слитков, если отличается' },
+      { name: 'mass', label: 'Масса итоговая (хим. чистая), г', type: 'grams', step: '0.1', hint: 'подставлено лигатурная × проба; поправьте по паспорту слитков, если отличается' },
       { name: 'vat', label: 'Счёт списания', type: 'select', options: [{ value: '0', label: 'без НДС — собственный металл' }, { value: '1', label: 'с НДС — покупной металл' }], value: '0', required: true, full: true, hint: 'покупной металл продаётся только с НДС, на экспорт или в ЕАЭС' },
       { type: 'html', html: `<div id="orWrap"><div class="fsec" style="margin:4px 0 6px">Происхождение металла (у кого куплено сырьё)</div><table class="tbl compact or-rows" id="orRows"><thead><tr><th>Происхождение (компания)</th><th>Контур</th><th class="num">На счёте</th><th class="num">Масса ХЧ, г</th><th class="num">Доля</th><th></th></tr></thead><tbody>${oRow()}</tbody></table><div style="margin-top:6px"><button type="button" class="btn sm" id="addORow">+ Добавить строку</button> <span class="muted small">если в контракте металл от нескольких компаний; сумма строк = масса контракта</span></div></div>` },
     ],
@@ -3907,7 +3926,7 @@ function formEditContract(c) {
   openForm({
     title: `Изменить контракт ${c.id}`, tag: stage('mvp2', 'А38 «Изменить»'),
     note: `<div class="note warn">Ключевые поля меняются процессом с обязательной причиной; после сохранения контракт перепроводится (А12): списание приводится к новой массе и дате, расход лимита пересчитывается. При проверке остатка учитывается собственное списание контракта — ложной нехватки не возникает.</div>`,
-    fields: [{ name: 'mass', label: 'Масса итоговая, г', type: 'number', step: '0.1', value: c.mass, required: true }, { name: 'date', label: 'Дата контракта', type: 'date', value: c.date, required: true, max: DB.today }, { name: 'reason', label: 'Причина изменения', type: 'textarea', required: true, full: true }],
+    fields: [{ name: 'mass', label: 'Масса итоговая, г', type: 'grams', step: '0.1', value: c.mass, required: true }, { name: 'date', label: 'Дата контракта', type: 'date', value: c.date, required: true, max: DB.today }, { name: 'reason', label: 'Причина изменения', type: 'textarea', required: true, full: true }],
     live: v => { const acc = account(c.accountId); const avail = r1(acc.balance + c.mass); return `<div class="lr"><span>Доступно на счёте с учётом собственного списания</span><b>${fmtKg(avail)}</b></div><div class="lr"><span>Остаток после изменения</span><b class="${avail - v.mass < 0 ? 'neg' : ''}">${fmtKg(r1(avail - v.mass))}${avail - v.mass < 0 ? ' — остаток станет отрицательным (предупреждение)' : ''}</b></div><div class="lr"><span>Новая стоимость</span><b>${fmtUsd(r2(c.quote * v.mass / OZ))}</b></div>`; },
     submit: v => { const w = changeSalesContract(c, { mass: v.mass, date: v.date }, v.reason); refreshDealStatus(d); toast('Контракт изменён и перепроведён', 'ok'); w.forEach(x => toast(x, 'warn', 9000)); },
   });
@@ -4033,7 +4052,7 @@ function formCorrection(a) {
   openForm({
     title: `Корректировка остатка: ${accountName(a)}`, tag: stage('mvp1', '3.3.8'),
     note: `<div class="note warn">Ручная транзакция без документа-основания: расхождения по сверке, металл по квартальному паспорту на шлак, возврат проб. Создаёт только администратор.</div>`,
-    fields: [{ name: 'reason', label: 'Основание', type: 'select', options: opt(CORRECTION_REASONS), required: true }, a.vat ? { name: 'sourceId', label: 'Происхождение (у кого куплен металл)', type: 'select', options: assetSources(a.assetId).filter(x => x.id !== a.assetId).map(x => ({ value: x.id, label: x.name })), required: true } : null, { name: 'qty', label: 'Количество, г (со знаком)', type: 'number', step: '0.1', required: true }, { name: 'date', label: 'Дата (по документу)', type: 'date', value: DB.today, required: true, max: DB.today, hint: 'для шлака — дата паспорта; металл падает на остаток этой датой' }, { name: 'comment', label: 'Комментарий / номер документа', type: 'textarea', required: true, full: true }],
+    fields: [{ name: 'reason', label: 'Основание', type: 'select', options: opt(CORRECTION_REASONS), required: true }, a.vat ? { name: 'sourceId', label: 'Происхождение (у кого куплен металл)', type: 'select', options: assetSources(a.assetId).filter(x => x.id !== a.assetId).map(x => ({ value: x.id, label: x.name })), required: true } : null, { name: 'qty', label: 'Количество, г (со знаком)', type: 'grams', step: '0.1', required: true }, { name: 'date', label: 'Дата (по документу)', type: 'date', value: DB.today, required: true, max: DB.today, hint: 'для шлака — дата паспорта; металл падает на остаток этой датой' }, { name: 'comment', label: 'Комментарий / номер документа', type: 'textarea', required: true, full: true }],
     live: v => `<div class="lr"><span>Остаток после корректировки</span><b>${fmtKg(r1(a.balance + (v.qty || 0)))}</b></div>`,
     submit: v => { addCorrection(a, v.qty, v.date, v.comment, v.reason, v.sourceId); toast('Корректировка проведена', 'ok'); },
   });
@@ -4078,11 +4097,11 @@ function formNewTransfer() {
       { name: 'toLocId', label: 'Куда', type: 'select', options: DB.locations.map(l => ({ value: l.id, label: l.name })), value: 'L-C1', required: true },
       { name: 'carrierId', label: 'Спецперевозчик', type: 'select', options: optCarriers(), required: true },
       { name: 'date', label: 'Дата перемещения', type: 'date', value: DB.today, required: true, max: DB.today },
-      { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', value: 12002.4 },
+      { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', value: 12002.4 },
       { name: 'Au_fineness', label: 'Au: проба, %', type: 'number', step: '0.01', value: 99.99, hint: 'пусто — металл не перемещается' },
-      { name: 'Au_mass', label: 'Au: хим. чистая масса, г', type: 'number', step: '0.1', hint: 'подставлено лигатурная × проба; можно поправить' },
+      { name: 'Au_mass', label: 'Au: хим. чистая масса, г', type: 'grams', step: '0.1', hint: 'подставлено лигатурная × проба; можно поправить' },
       { name: 'Ag_fineness', label: 'Ag: проба, %', type: 'number', step: '0.01', hint: 'пусто — металл не перемещается' },
-      { name: 'Ag_mass', label: 'Ag: хим. чистая масса, г', type: 'number', step: '0.1', hint: 'подставлено лигатурная × проба; можно поправить' },
+      { name: 'Ag_mass', label: 'Ag: хим. чистая масса, г', type: 'grams', step: '0.1', hint: 'подставлено лигатурная × проба; можно поправить' },
       { name: 'comment', label: 'Комментарий', type: 'text', full: true },
     ],
     live: (v, form) => {
@@ -4125,10 +4144,10 @@ function viewLimit(id) {
   <div class="panel"><div class="pt"><h2>Контракты продажи со ссылкой на лимит</h2><span class="muted small">отменённые не входят в расход</span></div>${table({ id: 'lsc', compact: true, rows: scs, rowHref: r => H.contract(r.id), rowClass: r => r.status === 'Отменена' ? 'dim' : '', cols: [{ key: 'id', label: 'Контракт', val: r => r.id }, { key: 'deal', label: 'Сделка / клиент', val: r => `${r.dealId} · ${client(deal(r.dealId).clientId).name}` }, { key: 'date', label: 'Дата', val: r => fmtD(r.date) }, { key: 'mass', label: 'Масса ХЧ', num: true, render: r => fmtKg(r.mass) }, { key: 'lig', label: 'Лигатура (расход)', num: true, render: r => fmtKg(contractLig(r)), total: sumCol(r => r.status !== 'Отменена' ? contractLig(r) : 0) }, { key: 'status', label: 'Статус', render: r => badge(r.status) }], totals: true })}</div>
   <div class="panel"><div class="pt"><h2>Перемещения со ссылкой на лимит</h2></div>${table({ id: 'ltr', compact: true, rows: trs, rowHref: r => H.transfer(r.id), rowClass: r => r.status === 'Отменено' ? 'dim' : '', cols: [{ key: 'id', label: 'Перемещение', val: r => r.id }, { key: 'date', label: 'Дата', val: r => fmtD(r.date) }, { key: 'route', label: 'Маршрут', val: r => `${locName(r.fromLocId)} → ${locName(r.toLocId)}` }, { key: 'mass', label: 'Лигатура ' + l.metal + ' (расход)', num: true, render: r => fmtKg(transferLig(r, l.metal)), total: sumCol(r => r.status === 'Проведено' ? transferLig(r, l.metal) : 0) }, { key: 'status', label: 'Статус', render: r => badge(r.status) }], totals: true })}</div>`;
 }
-function formAddAdj(l) { openForm({ title: `Корректировка лимита ${l.name}`, tag: stage('mvp1'), fields: [{ name: 'qty', label: 'Количество, г (со знаком)', type: 'number', step: '0.1', required: true }, { name: 'date', label: 'Дата документа', type: 'date', value: DB.today, required: true }, { name: 'comment', label: 'Комментарий / документ', type: 'textarea', required: true, full: true }], live: v => `<div class="lr"><span>Установлено после корректировки</span><b>${fmtKg(r1(limitInstalled(l) + (v.qty || 0)))}</b></div><div class="lr"><span>Остаток</span><b>${fmtKg(r1(limitRemaining(l) + (v.qty || 0)))}</b></div>`, submit: v => { addLimitAdjustment(l, v.qty, v.date, v.comment); toast('Корректировка добавлена, «Установлено» пересчитано', 'ok'); } }); }
+function formAddAdj(l) { openForm({ title: `Корректировка лимита ${l.name}`, tag: stage('mvp1'), fields: [{ name: 'qty', label: 'Количество, г (со знаком)', type: 'grams', step: '0.1', required: true }, { name: 'date', label: 'Дата документа', type: 'date', value: DB.today, required: true }, { name: 'comment', label: 'Комментарий / документ', type: 'textarea', required: true, full: true }], live: v => `<div class="lr"><span>Установлено после корректировки</span><b>${fmtKg(r1(limitInstalled(l) + (v.qty || 0)))}</b></div><div class="lr"><span>Остаток</span><b>${fmtKg(r1(limitRemaining(l) + (v.qty || 0)))}</b></div>`, submit: v => { addLimitAdjustment(l, v.qty, v.date, v.comment); toast('Корректировка добавлена, «Установлено» пересчитано', 'ok'); } }); }
 function formNewLimit() {
   openForm({ title: 'Внести лимит по полученной лицензии', tag: stage('mvp1'), note: `<div class="note info">В MVP лимит вносится вручную; процесс получения лицензии — после MVP. У собственника по металлу может действовать только один лимит (А18): прежний переводится в «Архив».</div>`,
-    fields: [{ name: 'assetId', label: 'Собственник', type: 'select', options: optAssets(), required: true }, { name: 'metal', label: 'Металл', type: 'select', options: optMetals(), required: true }, { name: 'dateFrom', label: 'Период: начало', type: 'date', value: '2027-01-01', required: true }, { name: 'dateTo', label: 'Период: окончание', type: 'date', value: '2027-12-31', required: true }, { name: 'volume', label: 'Установленный объём, г', type: 'number', step: '0.1', required: true, value: 100000 }, { name: 'doc', label: 'Документ-основание', type: 'text', value: 'Лицензия.pdf' }, { name: 'status', label: 'Статус', type: 'select', options: opt(['Действует', 'Архив']) }],
+    fields: [{ name: 'assetId', label: 'Собственник', type: 'select', options: optAssets(), required: true }, { name: 'metal', label: 'Металл', type: 'select', options: optMetals(), required: true }, { name: 'dateFrom', label: 'Период: начало', type: 'date', value: '2027-01-01', required: true }, { name: 'dateTo', label: 'Период: окончание', type: 'date', value: '2027-12-31', required: true }, { name: 'volume', label: 'Установленный объём, г', type: 'grams', step: '0.1', required: true, value: 100000 }, { name: 'doc', label: 'Документ-основание', type: 'text', value: 'Лицензия.pdf' }, { name: 'status', label: 'Статус', type: 'select', options: opt(['Действует', 'Архив']) }],
     live: v => { const ex = activeLimit(v.assetId, v.metal); return ex && v.status === 'Действует' ? `<span class="neg">У ${esc(assetName(v.assetId))} по ${v.metal} уже действует ${esc(ex.name)} — сохранение будет заблокировано, пока он не переведён в архив.</span>` : '<span class="muted">Проверка А18 пройдена</span>'; },
     submit: v => { const l = createLimit(v); toast('Лимит ' + l.name + ' создан', 'ok'); setTimeout(() => go(H.limit(l.id)), 0); } });
 }
@@ -4304,7 +4323,7 @@ function formNewRecon(accId) {
   const accs = vis.accounts().filter(a => a.type === 'processor');
   const months = []; for (let i = 1; i <= 6; i++) { const d = new Date(DB.today + 'T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() - i); months.push(d.toISOString().slice(0, 7)); }
   openForm({ title: 'Акт сверки с переработчиком за месяц', tag: stage('proto'), note: '<div class="note info">Наш остаток на конец месяца — сумма транзакций по дате транзакции (так же BI считает остаток на дату). Остаток по выписке завода вводится вручную. Расхождение закрывает корректировка администратора.</div>',
-    fields: [{ name: 'accountId', label: 'Учётный счёт металла', type: 'select', options: accs.map(a => ({ value: a.id, label: accountName(a) })), value: accId || (accs[0] && accs[0].id), required: true }, { name: 'period', label: 'Месяц', type: 'select', options: months.map(m => ({ value: m, label: m.slice(5) + '.' + m.slice(0, 4) })), required: true }, { name: 'plantBalance', label: 'Остаток по выписке завода, г', type: 'number', step: '0.1', required: true }, { name: 'comment', label: 'Комментарий', type: 'textarea', full: true }],
+    fields: [{ name: 'accountId', label: 'Учётный счёт металла', type: 'select', options: accs.map(a => ({ value: a.id, label: accountName(a) })), value: accId || (accs[0] && accs[0].id), required: true }, { name: 'period', label: 'Месяц', type: 'select', options: months.map(m => ({ value: m, label: m.slice(5) + '.' + m.slice(0, 4) })), required: true }, { name: 'plantBalance', label: 'Остаток по выписке завода, г', type: 'grams', step: '0.1', required: true }, { name: 'comment', label: 'Комментарий', type: 'textarea', full: true }],
     live: v => { const a = account(v.accountId); if (!a) return ''; const ours = balanceOnDate(a.id, lastDayOfMonth(v.period)); const diff = r1((v.plantBalance || 0) - ours); return `<div class="lr"><span>Наш остаток на ${fmtD(lastDayOfMonth(v.period))}</span><b>${fmtKg(ours)}</b></div><div class="lr"><span>Расхождение (завод − мы)</span><b class="${Math.abs(diff) >= 0.05 ? 'neg' : 'pos'}">${fmtKg(diff)} → ${Math.abs(diff) < 0.05 ? 'Сверено' : 'Расхождение'}</b></div>`; },
     submit: v => { const r = createReconciliation(account(v.accountId), v.period, v.plantBalance, v.comment); toast('Акт сверки ' + r.id + ' создан: ' + r.status, r.status === 'Сверено' ? 'ok' : 'warn'); }, submitLabel: 'Создать акт' });
 }
@@ -4339,7 +4358,7 @@ function formSetStatus(kind, rec, statuses) {
 /* ---------- начисления ---------- */
 function formChangeAccrual(a) {
   openForm({ title: `Изменить фактические данные: ${a.id}`, tag: stage('mvp2', 'А38'), note: CHANGE_NOTE,
-    fields: [{ name: 'factDate', label: 'Фактическая дата', type: 'date', value: a.factDate, required: true, max: DB.today }, { name: 'factMass', label: 'Фактическая масса, г', type: 'number', step: '0.1', value: a.factMass, required: true }, REASON_FIELD],
+    fields: [{ name: 'factDate', label: 'Фактическая дата', type: 'date', value: a.factDate, required: true, max: DB.today }, { name: 'factMass', label: 'Фактическая масса, г', type: 'grams', step: '0.1', value: a.factMass, required: true }, REASON_FIELD],
     live: v => `<div class="lr"><span>Транзакция на ${esc(accountName(account(a.accountId)))}</span><b class="${v.factMass < 0 ? 'neg' : ''}">${fmtKg(v.factMass)} датой ${fmtD(v.factDate)}</b></div>`,
     submit: v => { changeAccrualFact(a, v.factDate, v.factMass, v.reason); toast('Начисление изменено и перепроведено', 'ok'); } });
 }
@@ -4347,7 +4366,7 @@ function formNewAccrual(lotId) {
   const lots = vis.lots().filter(l => l.status === 'В переработке');
   if (!lots.length) { toast('Нет партий в статусе «В переработке»', 'warn'); return; }
   openForm({ title: 'Создать начисление вручную', tag: stage('mvp1'), note: '<div class="note info">В MVP-1 начисления заводит сотрудник по правилам договора; в MVP-2 их создаёт приёмка отгрузки в переработку (А5). Целевой счёт определяется по партии: собственник × переработчик × металл.</div>',
-    fields: [{ name: 'lotId', label: 'Партия', type: 'select', options: lots.map(l => ({ value: l.id, label: `${l.id} · ${assetName(l.assetId)} → ${procShort(shipment(l.shipmentId).procId)}` })), value: lotId || lots[0].id, required: true }, { name: 'metal', label: 'Металл', type: 'select', options: optMetals(), required: true }, { name: 'type', label: 'Тип', type: 'select', options: [{ value: 'prelim', label: 'предварительное' }, { value: 'final', label: 'финальное' }], required: true }, { name: 'seq', label: 'Порядковый номер', type: 'number', value: 1 }, { name: 'planDate', label: 'Плановая дата', type: 'date', value: DB.today, required: true }, { name: 'planMass', label: 'Плановая масса, г', type: 'number', step: '0.1', required: true }, { name: 'comment', label: 'Комментарий', type: 'text', full: true }],
+    fields: [{ name: 'lotId', label: 'Партия', type: 'select', options: lots.map(l => ({ value: l.id, label: `${l.id} · ${assetName(l.assetId)} → ${procShort(shipment(l.shipmentId).procId)}` })), value: lotId || lots[0].id, required: true }, { name: 'metal', label: 'Металл', type: 'select', options: optMetals(), required: true }, { name: 'type', label: 'Тип', type: 'select', options: [{ value: 'prelim', label: 'предварительное' }, { value: 'final', label: 'финальное' }], required: true }, { name: 'seq', label: 'Порядковый номер', type: 'number', value: 1 }, { name: 'planDate', label: 'Плановая дата', type: 'date', value: DB.today, required: true }, { name: 'planMass', label: 'Плановая масса, г', type: 'grams', step: '0.1', required: true }, { name: 'comment', label: 'Комментарий', type: 'text', full: true }],
     live: v => { const l = lot(v.lotId); if (!l) return ''; const ex = accrualsOfLot(l.id).filter(a => a.metal === v.metal && a.type === 'final' && a.status !== 'Отменено'); return `<div class="lr"><span>Плановый выход ${v.metal} по партии</span><b>${fmtKg(l[v.metal + '_yield_plan'])}</b></div>${v.type === 'final' && ex.length ? `<div class="lr"><span></span><b class="neg">По ${v.metal} уже есть финальное начисление (${ex[0].id}) — финальное ровно одно</b></div>` : ''}`; },
     submit: v => { const l = lot(v.lotId); if (v.type === 'final' && accrualsOfLot(l.id).some(a => a.metal === v.metal && a.type === 'final' && a.status !== 'Отменено')) throw new Error('Финальное начисление по металлу — ровно одно.'); const a = createAccrualManual(l, v); toast('Начисление ' + a.id + ' создано', 'ok'); } });
 }
@@ -4414,7 +4433,7 @@ function formEditContract(c) {
 function formChangeContractFull(c) { // расширенный «Изменить»: масса, дата, продавец, место забора
   const d = deal(c.dealId);
   openForm({ title: `Изменить контракт ${c.id}`, tag: stage('mvp2', 'А38'), note: CHANGE_NOTE + '<div class="note info small">При проверке остатка учитывается собственное списание контракта — ложной нехватки не возникает; при смене счёта пересчитываются старый и новый (А12).</div>', wide: true,
-    fields: [{ name: 'assetId', label: 'Продавец (собственник)', type: 'select', options: optAssets(), value: c.assetId }, { name: 'pickupLocId', label: 'Место забора', type: 'select', options: optLocs(), value: c.pickupLocId }, { name: 'date', label: 'Дата контракта', type: 'date', value: c.date, required: true, max: DB.today }, { name: 'mass', label: 'Масса итоговая, г', type: 'number', step: '0.1', value: c.mass, required: true }, { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', value: c.ligMass }, { name: 'fineness', label: 'Проба, %', type: 'number', step: '0.01', value: c.fineness }, REASON_FIELD],
+    fields: [{ name: 'assetId', label: 'Продавец (собственник)', type: 'select', options: optAssets(), value: c.assetId }, { name: 'pickupLocId', label: 'Место забора', type: 'select', options: optLocs(), value: c.pickupLocId }, { name: 'date', label: 'Дата контракта', type: 'date', value: c.date, required: true, max: DB.today }, { name: 'mass', label: 'Масса итоговая, г', type: 'grams', step: '0.1', value: c.mass, required: true }, { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', value: c.ligMass }, { name: 'fineness', label: 'Проба, %', type: 'number', step: '0.01', value: c.fineness }, REASON_FIELD],
     live: v => { const acc = findAccountByLoc(v.assetId, v.pickupLocId, d.metal, v.assetId === c.assetId ? !!c.vat : false); const own = acc && acc.id === c.accountId ? c.mass : 0; const avail = acc ? r1(acc.balance + own) : null; return `<div class="lr"><span>Счёт-источник</span><b>${acc ? esc(accountName(acc)) + ': доступно ' + fmtKg(avail) : '<span class="neg">счёта нет — будет заблокировано</span>'}</b></div>${acc ? `<div class="lr"><span>Остаток после изменения</span><b class="${avail - v.mass < 0 ? 'neg' : ''}">${fmtKg(r1(avail - v.mass))}${avail - v.mass < 0 ? ' — будет заблокировано' : ''}</b></div>` : ''}<div class="lr"><span>Новая стоимость</span><b>${fmtUsd(r2(c.quote * (v.mass || 0) / OZ))}</b></div>`; },
     submit: v => { const { reason, ...data } = v; const w = changeSalesContract(c, data, reason); c.groupId = asset(c.assetId).groupId; refreshDealStatus(d); toast('Контракт изменён и перепроведён', 'ok'); w.forEach(x => toast(x, 'warn', 9000)); } });
 }
@@ -4425,7 +4444,7 @@ function formEditPayment(p) {
 }
 function formChangeTransfer(t) {
   openForm({ title: `Изменить перемещение ${t.id}`, tag: stage('mvp2', 'А38'), note: CHANGE_NOTE, wide: true,
-    fields: [{ name: 'fromLocId', label: 'Откуда', type: 'select', options: optLocs(), value: t.fromLocId }, { name: 'toLocId', label: 'Куда', type: 'select', options: optLocs(), value: t.toLocId }, { name: 'date', label: 'Дата перемещения', type: 'date', value: t.date, required: true, max: DB.today }, { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', value: t.ligMass }, { name: 'Au_mass', label: 'Au: хим. чистая масса, г', type: 'number', step: '0.1', value: t.Au_mass || null }, { name: 'Ag_mass', label: 'Ag: хим. чистая масса, г', type: 'number', step: '0.1', value: t.Ag_mass || null }, REASON_FIELD],
+    fields: [{ name: 'fromLocId', label: 'Откуда', type: 'select', options: optLocs(), value: t.fromLocId }, { name: 'toLocId', label: 'Куда', type: 'select', options: optLocs(), value: t.toLocId }, { name: 'date', label: 'Дата перемещения', type: 'date', value: t.date, required: true, max: DB.today }, { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', value: t.ligMass }, { name: 'Au_mass', label: 'Au: хим. чистая масса, г', type: 'grams', step: '0.1', value: t.Au_mass || null }, { name: 'Ag_mass', label: 'Ag: хим. чистая масса, г', type: 'grams', step: '0.1', value: t.Ag_mass || null }, REASON_FIELD],
     submit: v => { const { reason, ...data } = v; const w = changeTransfer(t, { ...data, Au_mass: data.Au_mass || 0, Ag_mass: data.Ag_mass || 0 }, reason); toast('Перемещение изменено и перепроведено', 'ok'); w.forEach(x => toast(x, 'warn', 9000)); } });
 }
 function formEditTransfer(t) {
@@ -5249,6 +5268,11 @@ function viewMetalPlan() {
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.12', items: [
+    'Разряды в полях с граммами видны прямо во время ввода: 10000 сразу становится 10 000',
+    'Так теперь во всех формах, где вводятся граммы: партии и химия, начисления, контракты, перемещения, лимиты, корректировки, акты сверки',
+    'В этих полях отключены всплывающие подсказки браузера с прошлыми значениями',
+  ] },
   { v: '1.9.11', items: [
     'Отгрузку без спецификации нельзя отправить никаким способом: у неё доступны только статусы «Планируется» и «Отмена отправки»',
     'Закрыта ручная смена статуса администратором для таких отгрузок и партий: в списке статусов остались только допустимые',
@@ -5736,7 +5760,7 @@ function runAction(act, r, el) {
     case 'giisReport': return openForm({ title: 'Отчёт о переходе собственности в ГИИС ДМДК', tag: stage('proto'), note: '<div class="note info">5 календарных дней после передачи металла (блок 11 схемы процесса). В ТЗ отчётность не описана — показано как задача со сроком.</div>', fields: [{ name: 'date', label: 'Дата подачи', type: 'date', value: DB.today, required: true, max: DB.today }], submit: v => { salesContract(id).giisReported = v.date; logEvent('contract', id, 'Подан отчёт в ГИИС ДМДК ' + fmtD(v.date)); toast('Отчёт отмечен', 'ok'); }, submitLabel: 'Подано' });
     case 'rfmReport': return openForm({ title: 'Отчёт в Росфинмониторинг', tag: stage('proto'), note: '<div class="note info">3 рабочих дня после поступления денег (блок 11 схемы процесса).</div>', fields: [{ name: 'date', label: 'Дата подачи', type: 'date', value: DB.today, required: true, max: DB.today }], submit: v => { payment(id).rfmReported = v.date; logEvent('payment', id, 'Подан отчёт в Росфинмониторинг ' + fmtD(v.date)); toast('Отчёт отмечен', 'ok'); }, submitLabel: 'Подано' });
     case 'newRecon': return formNewRecon(r.page === 'accounts' ? id : null);
-    case 'reconCorrect': { const rc = DB.reconciliations.find(x => x.id === el.dataset.id); return openForm({ title: 'Корректировка по итогам сверки ' + rc.id, tag: stage('mvp1', '3.3.8'), note: `<div class="note warn">Администратор приводит остаток ${esc(accountName(account(rc.accountId)))} к выписке завода. Это ручная транзакция без документа-основания.</div>`, fields: [{ name: 'qty', label: 'Количество, г (со знаком)', type: 'number', step: '0.1', value: rc.diff, required: true }, { name: 'date', label: 'Дата', type: 'date', value: DB.today, required: true, max: DB.today }, { name: 'comment', label: 'Причина', type: 'textarea', value: 'По акту сверки ' + rc.id + ' за ' + rc.period + (rc.comment ? ': ' + rc.comment : ''), required: true, full: true }], submit: v => { addCorrection(account(rc.accountId), v.qty, v.date, v.comment); rc.status = 'Сверено'; rc.comment = (rc.comment ? rc.comment + '. ' : '') + 'Закрыто корректировкой ' + fmtD(v.date); toast('Корректировка проведена, акт закрыт', 'ok'); } }); }
+    case 'reconCorrect': { const rc = DB.reconciliations.find(x => x.id === el.dataset.id); return openForm({ title: 'Корректировка по итогам сверки ' + rc.id, tag: stage('mvp1', '3.3.8'), note: `<div class="note warn">Администратор приводит остаток ${esc(accountName(account(rc.accountId)))} к выписке завода. Это ручная транзакция без документа-основания.</div>`, fields: [{ name: 'qty', label: 'Количество, г (со знаком)', type: 'grams', step: '0.1', value: rc.diff, required: true }, { name: 'date', label: 'Дата', type: 'date', value: DB.today, required: true, max: DB.today }, { name: 'comment', label: 'Причина', type: 'textarea', value: 'По акту сверки ' + rc.id + ' за ' + rc.period + (rc.comment ? ': ' + rc.comment : ''), required: true, full: true }], submit: v => { addCorrection(account(rc.accountId), v.qty, v.date, v.comment); rc.status = 'Сверено'; rc.comment = (rc.comment ? rc.comment + '. ' : '') + 'Закрыто корректировкой ' + fmtD(v.date); toast('Корректировка проведена, акт закрыт', 'ok'); } }); }
     case 'editTolerance': return openForm({ title: 'Допуск полной оплаты', fields: [{ name: 'tol', label: 'Допуск, USD', type: 'number', step: '0.01', value: DB.params.payTolerance, required: true }], submit: v => { DB.params.payTolerance = v.tol; DB.deals.forEach(refreshDealStatus); toast('Допуск изменён, признаки оплаты пересчитаны', 'ok'); } });
   }
 }
