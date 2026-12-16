@@ -974,20 +974,26 @@ function planGaps(filter) {
 function planGapsNote(filter) {
   const g = planGaps(filter), last = g.byLast.filter(x => !x.draft), drafts = g.byLast.filter(x => x.draft); let out = '';
   const li = x => `${lotRefOf(x.l)} (${esc(assetName(x.l.assetId))}, приёмка ${fmtD(x.d)}) — ${refLink('procContract', x.c.id, pcNo(x.c))}`;
-  if (last.length) out += `<div class="note info small" style="margin-top:10px"><b>План по последнему договору.</b> На ожидаемую дату приёмки договора нет, сроки и извлечение взяты из последнего договора с этим заводом: ${last.map(li).join('; ')}. Небольшое расхождение с будущим договором для плана не критично; принять партию можно будет только по договору, в период которого попадает дата приёмки.</div>`;
-  if (drafts.length) out += `<div class="note info small" style="margin-top:10px"><b>План по проекту договора.</b> Действующего или архивного договора с этим заводом у собственника ещё нет, сроки и извлечение взяты из договора в статусе «Проект»: ${drafts.map(li).join('; ')}. К приёмке договор нужно сделать действующим.</div>`;
+  if (last.length) out += `<div class="note info small" style="margin-top:10px"><b>План по последнему договору.</b> На ожидаемую дату приёмки договора нет, сроки взяты из последнего договора с этим заводом: ${last.map(li).join('; ')}. Небольшое расхождение с будущим договором для плана не критично; принять партию можно будет только по договору, в период которого попадает дата приёмки.</div>`;
+  if (drafts.length) out += `<div class="note info small" style="margin-top:10px"><b>План по проекту договора.</b> Действующего или архивного договора с этим заводом у собственника ещё нет, сроки взяты из договора в статусе «Проект»: ${drafts.map(li).join('; ')}. К приёмке договор нужно сделать действующим.</div>`;
   if (g.noRules.length) out += `<div class="note warn small" style="margin-top:10px"><b>В плане не полностью: в договоре нет правил для типа выходной продукции партии.</b> ${g.noRules.map(x => `${lotRefOf(x.l)} (${esc(ptName(x.l.outputProductId))}; ${esc(x.re.join('; '))}) — ${refLink('procContract', x.c.id, pcNo(x.c))}`).join('; ')}. Добавьте в договор правила для этого типа — иначе приёмка не пройдёт.</div>`;
   if (g.none.length) out += `<div class="note warn small" style="margin-top:10px"><b>Не вошли в план: нет договора на этот вид сырья.</b> У собственника нет договора с этим заводом, в котором есть вид сырья отгрузки, условия взять неоткуда: ${g.none.map(x => `${lotRefOf(x.l)} (${esc(assetName(x.l.assetId))} → ${esc(procName(x.sh.procId))}, приёмка ${fmtD(x.d)})`).join('; ')}.</div>`;
   return out;
 }
-/* v1.9.6: извлечение — два необязательных поля договора (extrAu, extrAg) вместо таблицы по диапазонам содержания (договорённость 15.12).
-   Нужны только плану: плановый выход = масса по нашей химии × извлечение. Поле пустое — план считается без потерь (100 %) */
+/* Извлечение — два необязательных поля договора (extrAu, extrAg), v1.9.6.
+   v1.9.8: правило «сколько вбито — столько и к выходу».
+   · Фактическая отгрузка (партии спецификации): извлечение не применяется нигде. Аванс = масса по нашей химии × доля, плановое финальное = масса − авансы
+     (как в ТЗ «Начисления»), фактическое финальное — по итоговым цифрам завода; потери уже внутри них.
+   · Плановая отгрузка (оценка): к выходу идёт вбитая оценка; если в договоре извлечение заполнено — оценка умножается на него. По умолчанию поля пустые */
 function contractExtr(c, m) { const v = c ? c['extr' + m] : null; return v == null || v === '' ? null : Number(v); }
 function pcExtrLabel(c) { const p = METALS.filter(m => contractExtr(c, m) != null).map(m => `${m} ${fmtPct(contractExtr(c, m))}`); return p.length ? p.join(' · ') : null; }
-function pickExtr(cid, chem) { // { Au, Ag } в процентах; металла в партии нет — null
+function estExtr(cid, chem) { // для оценки плановой отгрузки: { Au, Ag } в процентах из договора; поле пустое — 100
   const c = procContract(cid), out = {};
   for (const m of METALS) { const conc = chem[m + '_conc'] || 0; if (conc <= 0) { out[m] = null; continue; } const e = contractExtr(c, m); out[m] = e == null ? 100 : e; }
   return out;
+}
+function pickExtr(cid, chem) { // для партий спецификации: всегда 100 — к выходу идёт масса по нашей химии; металла в партии нет — null
+  const out = {}; for (const m of METALS) out[m] = (chem[m + '_conc'] || 0) > 0 ? 100 : null; return out;
 }
 function extrLabel(ex) { return ex ? METALS.filter(m => ex[m] != null).map(m => `${m} ${fmtPct(ex[m])}`).join(' · ') || '—' : null; }
 /* дата, на которую для партии подбирается договор до приёмки: факт приёмки, иначе ожидаемая приёмка (как в прогнозе начислений) */
@@ -1301,7 +1307,7 @@ function forecastAccruals(filter) {
     planLots(sh).forEach(l => {
       const pc = planProcContract(l.assetId, sh.procId, sh.productId, acc0); if (!pc) return;
       const contract = pc.c;
-      const cond = pickExtr(contract.id, chemOf(l, 'our')); if (!cond) return;
+      const cond = l.estimate ? estExtr(contract.id, chemOf(l, 'our')) : pickExtr(contract.id, chemOf(l, 'our')); if (!cond) return;   // v1.9.8: извлечение — только к оценке плановой отгрузки
       const rules = rulesFor(contract.id, l.outputProductId, sh.productId);
       rules.forEach(rule => {
         const mass = l[rule.metal + '_mass_our']; if (!(mass > 0)) return;
@@ -1990,7 +1996,7 @@ function emptyDB() {
     today: DEMO_TODAY, nowStamp: DEMO_TODAY + 'T09:00', currentUserId: 'U1',
     groups: [], assets: [], processors: [], carriers: [], locations: [], metals: [], productTypes: [], clients: [], users: [],
     deliveryTerms: [], arbThresholds: [], calendar: [], sources: [], schemaV: 19, params: { payTolerance: 100 },
-    procContracts: [], conditions: [], rules: [], m193: true, m194: true, m196: true, m197: true,
+    procContracts: [], conditions: [], rules: [], m193: true, m194: true, m196: true, m197: true, m198: true,
     shipments: [], lots: [], accruals: [],
     deals: [], salesContracts: [], payments: [],
     accounts: [], transactions: [], transfers: [], limits: [], limitAdjustments: [],
@@ -2106,12 +2112,12 @@ function buildDemo() {
     // один договор на два вида сырья: общие правила (Доре) + свои сроки по золоту для цементата (ПН-09)
     G: [['Au', 'prelim', 1, 5, 95], ['Au', 'final', 1, 10, null], ['Ag', 'final', 1, 20, null], ['Au', 'prelim', 1, 7, 80, 'work', null, ['PT-CEM']], ['Au', 'final', 1, 14, null, 'work', null, ['PT-CEM']]],
   };
-  /* извлечение (v1.9.6): два необязательных поля договора — Au %, Ag %; нужны только плану */
+  /* сколько металла возвращает завод в демо (для «цифр завода» в итоговой химии): Au %, Ag %. В договоры не записывается */
   const EXTR_DORE = [99.5, 97.5], EXTR_CEM = [98, 96], EXTR_CONC = [92, 85];
   function mkContract(spec) {
     const c = { id: nextNo('ДП', 3), status: 'Действующий', comment: '', file: 'Договор переработки.pdf', ds: '', prevId: null, ...spec };
     c.productIds = spec.productIds || [spec.productId]; delete c.productId;
-    const ex = spec.extr === null ? [null, null] : spec.extr || EXTR_DORE; c.extrAu = ex[0]; c.extrAg = ex[1]; delete c.extr;
+    const ex = spec.extr || [null, null]; c.extrAu = ex[0]; c.extrAg = ex[1]; delete c.extr;   // v1.9.8: по умолчанию пусто — к выходу идёт то, что вбито
     c.groupId = asset(c.assetId).groupId;
     DB.procContracts.push(c);
     delete c.volumeAu; delete c.volumeAg;
@@ -2121,12 +2127,12 @@ function buildDemo() {
   const DP1 = mkContract({ no: 'ДП-ТГ/ПАЗ-2026', signed: MB('2025-12-10'), assetId: 'A1', procId: 'P1', productId: 'PT-DORE', dateFrom: MB('2026-01-01'), dateTo: MB('2026-12-31'), rules: 'A', volumeAu: 400000, volumeAg: 1500000 });
   const DP2 = mkContract({ no: 'ДП-СГ/ПАЗ-2026', signed: MB('2025-12-15'), assetId: 'A2', procId: 'P1', productId: 'PT-DORE', dateFrom: MB('2026-01-01'), dateTo: MB('2026-12-31'), rules: 'A', volumeAu: 150000, volumeAg: 500000 });
   const DP3 = mkContract({ no: 'ДП-ОГ/ВАЗ-2026', signed: MB('2025-12-20'), assetId: 'A3', procId: 'P2', productId: 'PT-DORE', dateFrom: MB('2026-01-01'), dateTo: MB('2026-12-31'), rules: 'B', volumeAu: 300000, volumeAg: 900000 });
-  const DP4 = mkContract({ no: 'ДП-ПГ/СМК-2026', signed: MB('2026-02-01'), assetId: 'A4', procId: 'P3', productId: 'PT-CEM', dateFrom: MB('2026-03-01'), dateTo: MB('2027-02-28'), rules: 'C', extr: EXTR_CEM, volumeAu: null, volumeAg: null });
+  const DP4 = mkContract({ no: 'ДП-ПГ/СМК-2026', signed: MB('2026-02-01'), assetId: 'A4', procId: 'P3', productId: 'PT-CEM', dateFrom: MB('2026-03-01'), dateTo: MB('2027-02-28'), rules: 'C', volumeAu: null, volumeAg: null });
   const DP5 = mkContract({ no: 'ДП-ПГ/ВАЗ-2026', signed: MB('2026-02-05'), assetId: 'A4', procId: 'P2', productId: 'PT-DORE', dateFrom: MB('2026-03-01'), dateTo: MB('2027-02-28'), rules: 'B', volumeAu: 80000, volumeAg: 250000 });
   const DP6 = mkContract({ no: 'ДП-КП/ВАЗ-2026', signed: MB('2025-12-22'), assetId: 'A5', procId: 'P2', productId: 'PT-DORE', dateFrom: MB('2026-01-01'), dateTo: MB('2026-12-31'), rules: 'E', volumeAu: 200000, volumeAg: 600000, comment: 'Нетиповые правила (исключение для демонстрации): Au 80 % через 12 р.д., финал через 16; Ag 100 % через 20 р.д.' });
   const DP7 = mkContract({ no: 'ДП-ЗГ/ПАЗ-2026', signed: MB('2025-12-25'), assetId: 'A6', procId: 'P1', productId: 'PT-DORE', dateFrom: MB('2026-01-01'), dateTo: MB('2026-12-31'), rules: 'D', volumeAu: 120000, volumeAg: 400000, comment: 'Типовые правила: Au 95 % через 5 р.д. + финал через 10; Ag — одним финальным начислением через 20 р.д.' });
   const DP8 = mkContract({ no: 'ДП-ЛГ/ВАЗ-2026', signed: MB('2026-01-12'), assetId: 'A7', procId: 'P2', productId: 'PT-DORE', dateFrom: MB('2026-02-01'), dateTo: MB('2027-01-31'), rules: 'B', volumeAu: 100000, volumeAg: 300000 });
-  const DP9 = mkContract({ no: 'ДП-ЛГ/ВАЗ-К-2026', signed: MB('2026-03-15'), assetId: 'A7', procId: 'P2', productId: 'PT-CONC', dateFrom: MB('2026-04-01'), dateTo: MB('2027-03-31'), rules: 'F', extr: EXTR_CONC, volumeAu: null, volumeAg: null, comment: 'Концентрат: обычный ЖД-транспорт, извлечение ниже, срок дольше' });
+  const DP9 = mkContract({ no: 'ДП-ЛГ/ВАЗ-К-2026', signed: MB('2026-03-15'), assetId: 'A7', procId: 'P2', productId: 'PT-CONC', dateFrom: MB('2026-04-01'), dateTo: MB('2027-03-31'), rules: 'F', volumeAu: null, volumeAg: null, comment: 'Концентрат: обычный ЖД-транспорт, извлечение ниже, срок дольше' });
   mkContract({ no: 'ДП-ТГ/ПАЗ-2025', signed: MB('2024-12-10'), assetId: 'A1', procId: 'P1', productId: 'PT-DORE', dateFrom: MB('2025-01-01'), dateTo: MB('2025-12-31'), rules: 'A', volumeAu: 350000, volumeAg: 1200000, status: 'Архивный' });
   // v1.7.2: у каждого собственника демо договор с обоими аффинажными заводами (партия любого собственника может ехать в любой отгрузке)
   mkContract({ no: 'ДП-ТГ/ВАЗ-2026', signed: MB('2026-01-20'), assetId: 'A1', procId: 'P2', productId: 'PT-DORE', dateFrom: MB('2026-02-01'), dateTo: MB('2027-01-31'), rules: 'B', volumeAu: 150000, volumeAg: 500000 });
@@ -2143,7 +2149,7 @@ function buildDemo() {
   { const base = DB.procContracts.find(x => x.no === 'ДП-ТГ/ПАЗ-2025'); base.dateTo = MB('2025-06-30');
     const dsC = mkContract({ no: 'ДП-ТГ/ПАЗ-2025', ds: 'ДС № 1 от ' + fmtD(MB('2025-06-20')), signed: MB('2025-06-20'), assetId: 'A1', procId: 'P1', productId: 'PT-DORE', dateFrom: MB('2025-07-01'), dateTo: MB('2025-12-31'), rules: 'A96', status: 'Архивный', prevId: base.id, comment: 'Доп. соглашение меняет правила начисления: аванс по золоту 96 % вместо 95 %. Заведено новой записью копированием' });
     DP1.prevId = dsC.id; }
-  mkContract({ no: 'ДП-ОГ/СМК-2026', signed: MB('2026-02-20'), assetId: 'A3', procId: 'P3', productId: 'PT-CEM', dateFrom: MB('2026-03-01'), dateTo: MB('2027-02-28'), rules: 'C', extr: EXTR_CEM, status: 'Отменённый', cancelReason: 'Заведён по ошибке: договор должен быть с Полярным ГОКом, а не с Ольховским', comment: 'Пример отменённого договора: не удаляется, для начислений не используется' });
+  mkContract({ no: 'ДП-ОГ/СМК-2026', signed: MB('2026-02-20'), assetId: 'A3', procId: 'P3', productId: 'PT-CEM', dateFrom: MB('2026-03-01'), dateTo: MB('2027-02-28'), rules: 'C', status: 'Отменённый', cancelReason: 'Заведён по ошибке: договор должен быть с Полярным ГОКом, а не с Ольховским', comment: 'Пример отменённого договора: не удаляется, для начислений не используется' });
 
   /* ---------- лимиты ---------- */
   const LIM = {};
@@ -2169,8 +2175,8 @@ function buildDemo() {
   // L(lig, auC, agC, opts): opts.proc = {auC, agC, kAu, kAg}, opts.arb = {...}, opts.confirm = {source, date}
   const L = (lig, auC, agC, o = {}) => ({ lig, auC, agC, ...o });
   function procYield(l, lig, cut) { // выход по документам: масса по химии разреза × извлечение × поправка
-    const ex = l.extrPlan; const out = {};
-    METALS.forEach(m => { const c = cut[m.toLowerCase() + 'C']; const k = cut['k' + m] != null ? cut['k' + m] : 1; out[m + '_conc'] = c; out[m + '_mass'] = r1(lig * c / 100); out[m + '_yield'] = r1(lig * c / 100 * (ex && ex[m] != null ? ex[m] : 99) / 100 * k); });
+    const rec = ({ 'PT-CEM': EXTR_CEM, 'PT-CONC': EXTR_CONC })[shipment(l.shipmentId).productId] || EXTR_DORE; const out = {};   // v1.9.8: возврат завода — типовой для вида сырья
+    METALS.forEach((m, i) => { const c = cut[m.toLowerCase() + 'C']; const k = cut['k' + m] != null ? cut['k' + m] : 1; out[m + '_conc'] = c; out[m + '_mass'] = r1(lig * c / 100); out[m + '_yield'] = r1(lig * c / 100 * rec[i] / 100 * k); });
     return out;
   }
   function mkShipment(s) {
@@ -2449,7 +2455,7 @@ const isElma = () => UI.theme === 'elma';
 /* ---------- хранение ---------- */
 function persist() { try { syncPlanExtr(); } catch (e) { } try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ db: DB, seq: SEQ, saved: new Date().toISOString() })); } catch (e) { } try { if (typeof schedulePush === 'function') schedulePush(); } catch (e) { } }
 function restore() {
-  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; migrate193(); migrate194(); migrate196(); migrate197(); try { syncPlanExtr(); } catch (e) { } return true; } catch (e) { return false; }
+  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; migrate193(); migrate194(); migrate196(); migrate197(); migrate198(); try { syncPlanExtr(); } catch (e) { } return true; } catch (e) { return false; }
 }
 /* v1.9.3: данные, сохранённые версиями 1.9.0–1.9.2 — добавить «Сплав золотой» и пересчитать плановые предварительные начисления на новую базу (доля от массы по нашей химии) */
 function migrate193() {
@@ -2529,6 +2535,20 @@ function migrate197() {
   });
   DB.procContracts.forEach(c => { delete c.acceptLagDays; });
   DB.m197 = true;
+}
+/* v1.9.8: к партиям спецификации извлечение не применяется. У партий, по которым финальное ещё не исполнено и итоги не подтверждены,
+   плановый выход становится равен массе по нашей химии, плановое финальное — масса минус авансы. Исполненное и подтверждённое не трогается */
+function migrate198() {
+  if (DB.m198) return;
+  const q = replanAccruals.quiet; replanAccruals.quiet = true;
+  DB.lots.forEach(l => {
+    if (l.status === 'Отмена отправки' || l.finalConfirmed) return;
+    if (DB.accruals.some(a => a.lotId === l.id && a.type === 'final' && a.status === 'Исполнено')) return;
+    const was = JSON.stringify(l.extrPlan || null); l.extrPlan = pickExtr(null, chemOf(l, 'our')); calcPlannedYield(l);
+    if (ACCEPTED_STATUSES.includes(l.status) && was !== JSON.stringify(l.extrPlan)) { replanAccruals(l); logEvent('lot', l.id, 'v1.9.8: извлечение к партиям спецификации больше не применяется — плановое финальное пересчитано как масса минус авансы'); }
+  });
+  replanAccruals.quiet = q;
+  DB.m198 = true;
 }
 function resetDemo(mode) { try { localStorage.removeItem(STORAGE_KEY); } catch (e) { } if (mode === 'clean') buildClean(); else buildDemo(); UI.savedAt = null; persist(); toast(mode === 'clean' ? 'Чистая система: справочники, договоры переработки и лимиты заведены, документов нет. Начните с отгрузки.' : 'Данные восстановлены в исходное состояние', 'ok', 7000); if (REMOTE_ENABLED && REMOTE.url && REMOTE.auto) remotePush({ all: true }); go('#/overview'); }
 
@@ -2875,7 +2895,6 @@ function lotCols(opts = {}) {
     { key: 'spec', label: 'Спецификация', render: r => `<span title="${esc(r.specOur || '')}">${esc(r.specNo || '—')}</span>${(r.shareAu != null && r.shareAu !== 100) || (r.shareAg != null && r.shareAg !== 100) ? ` <span class="muted small" title="доля собственника в спецификации">Au ${r2(r.shareAu)} % · Ag ${r2(r.shareAg)} %</span>` : ''}`, sortVal: r => r.specNo || '', cls: 'nowrap' },
     { key: 'asset', label: 'Собственник', render: r => esc(assetName(r.assetId)) + (asset(r.assetId) && asset(r.assetId).external ? ' <span class="badge amber small">внешний</span>' : ''), sortVal: r => assetName(r.assetId), cls: 'nowrap' },
     ...(opts.withOrigin ? [{ key: 'origin', label: 'Происхождение', render: r => originCell(r.assetId, r.sourceId), sortVal: r => originName(r.sourceId), cls: 'nowrap' }] : []),
-    { key: 'cond', label: 'Извлечение (план)', render: r => r.extrPlan ? esc(extrLabel(r.extrPlan)) : '<span class="muted">—</span>', sortVal: r => r.extrPlan ? r.extrPlan.Au || r.extrPlan.Ag || 0 : -1 },
     { key: 'lig', label: 'Лиг. масса', num: true, sortVal: r => r.ligMass, render: r => fmtKg(r.ligMass), total: sumCol(r => r.ligMass) },
     { key: 'auc', label: 'Au, %', num: true, sortVal: r => r.Au_conc_our, render: r => fmtPct(r.Au_conc_our) },
     { key: 'aum', label: 'Au наша', num: true, sortVal: r => r.Au_mass_our, render: r => fmtKg(r.Au_mass_our), total: sumCol(r => r.Au_mass_our) },
@@ -2997,17 +3016,17 @@ function estimateEditor(initial) {
     form.addEventListener('click', e => { const b = e.target.closest('[data-erm]'); if (!b) return; if (form.querySelectorAll('tr.est-row').length > 1) form.querySelector(`tr.est-row[data-row="${b.dataset.erm}"]`).remove(); form.dispatchEvent(new Event('input')); });
     form.addEventListener('change', e => { if (/^ea_/.test(e.target.name || '')) form.dataset.estTouched = '1'; }, true);
   };
-  /* подпись у строки — договор, из которого план возьмёт сроки и извлечение; итог — сколько выйдет по оценке */
+  /* подпись у строки — договор, из которого план возьмёт сроки; итог — сколько пойдёт к выходу по оценке */
   const refresh = (form, procId, productId, dateIso) => {
-    let hAu = 0, hAg = 0;
+    let hAu = 0, hAg = 0, adj = false;
     read(form).forEach(r => { const td = form.querySelector(`[data-ec="${r.i}"]`); if (!td) return;
       if (!r.assetId) { td.innerHTML = '<span class="muted">—</span>'; return; }
       if (!hasAnyProcContract(r.assetId, procId)) { td.innerHTML = `<span class="neg">нет договора с переработчиком «${esc(procName(procId))}» — сохранить нельзя. Заведите договор (достаточно статуса «Проект»)</span>`; return; }
       const pc = planProcContract(r.assetId, procId, productId, dateIso || DB.today), c = pc && pc.c;
       if (!c) { td.innerHTML = `<span class="warn">договор с заводом есть, но вида сырья «${esc(ptName(productId))}» в нём нет — в план не попадёт</span>`; return; }
-      const ex = pickExtr(c.id, { Au_conc: r.Au > 0 ? 1 : 0, Ag_conc: r.Ag > 0 ? 1 : 0 }); hAu += (r.Au || 0) * (ex.Au || 0) / 100; hAg += (r.Ag || 0) * (ex.Ag || 0) / 100;
+      const ex = estExtr(c.id, { Au_conc: r.Au > 0 ? 1 : 0, Ag_conc: r.Ag > 0 ? 1 : 0 }); hAu += (r.Au || 0) * (ex.Au || 0) / 100; hAg += (r.Ag || 0) * (ex.Ag || 0) / 100; if (pcExtrLabel(c)) adj = true;
       td.innerHTML = esc(pcNo(c)) + (pc.exact ? '' : `<div class="muted small">${pc.draft ? 'договор в статусе «Проект»' : 'последний договор: на дату приёмки договора ещё нет'}</div>`); });
-    return { Au: r1(hAu), Ag: r1(hAg) };
+    return { Au: r1(hAu), Ag: r1(hAg), note: adj ? 'с учётом извлечения, заданного в договоре' : 'сколько вбито — столько и к выходу' };
   };
   return { html, read, wire, refresh };
 }
@@ -3015,21 +3034,21 @@ function formEstimate(sh) {
   if (!isPlanShip(sh) || sh.status !== 'Планируется') return toast('Оценка правится у плановой отгрузки в статусе «Планируется». У фактической план считается по спецификации.', 'warn', 7000);
   const est = estimateEditor(sh.estimate);
   openForm({ title: `Оценка металла · ${sh.id}`, tag: stage('mvp1'), wide: true,
-    note: '<div class="note info">Плановая отгрузка: спецификации ещё нет. По оценке отгрузка стоит в «Плане выхода металла»; сроки и извлечение берутся из договора собственника с переработчиком. Когда придёт спецификация — «Добавить спецификацию», и план пересчитается по точным значениям.</div>',
+    note: '<div class="note info">Плановая отгрузка: спецификации ещё нет. По оценке отгрузка стоит в «Плане выхода металла»; к выходу идёт то, что вбито; сроки берутся из договора собственника с переработчиком. Когда придёт спецификация — «Добавить спецификацию», и план пересчитается по точным значениям.</div>',
     fields: [{ type: 'html', html: est.html }],
-    live: (v, form) => { est.wire(form); const dd = expectedAccept(sh); const out = est.refresh(form, sh.procId, sh.productId, dd); return `<div class="lr"><span>Ожидаемая приёмка</span><b>${fmtD(dd)} <span class="muted" style="font-weight:400">· прибытие + ${shipLag(sh)} дн.</span></b></div><div class="lr"><span>Выйдет по оценке</span><b>Au ${fmtKg(out.Au)} · Ag ${fmtKg(out.Ag)} <span class="muted" style="font-weight:400">· после извлечения по договору</span></b></div>`; },
+    live: (v, form) => { est.wire(form); const dd = expectedAccept(sh); const out = est.refresh(form, sh.procId, sh.productId, dd); return `<div class="lr"><span>Ожидаемая приёмка</span><b>${fmtD(dd)} <span class="muted" style="font-weight:400">· прибытие + ${shipLag(sh)} дн.</span></b></div><div class="lr"><span>К выходу по оценке</span><b>Au ${fmtKg(out.Au)} · Ag ${fmtKg(out.Ag)} <span class="muted" style="font-weight:400">· ${out.note}</span></b></div>`; },
     submit: (v, form) => { setEstimate(sh, est.read(form)); toast('Оценка сохранена, план выхода металла пересчитан', 'ok'); } });
 }
 function estimatePanel(sh) {
   const es = sh.estimate || [];
   if (!isPlanShip(sh)) return es.length ? `<div class="note info small">Оценка при планировании: ${es.map(e => `${esc(assetName(e.assetId))} — Au ${fmtKg(e.Au)}, Ag ${fmtKg(e.Ag)}`).join('; ')}. Спецификация добавлена — план считается по ней.</div>` : '';
   const dd = expectedAccept(sh);
-  const rows = es.map(e => { const pc = planProcContract(e.assetId, sh.procId, sh.productId, dd || DB.today), c = pc && pc.c; const ex = c ? pickExtr(c.id, { Au_conc: e.Au > 0 ? 1 : 0, Ag_conc: e.Ag > 0 ? 1 : 0 }) : null; return { ...e, c, pc, hAu: ex ? r1(e.Au * (ex.Au || 0) / 100) : null, hAg: ex ? r1(e.Ag * (ex.Ag || 0) / 100) : null }; });
+  const rows = es.map(e => { const pc = planProcContract(e.assetId, sh.procId, sh.productId, dd || DB.today), c = pc && pc.c; const ex = c ? estExtr(c.id, { Au_conc: e.Au > 0 ? 1 : 0, Ag_conc: e.Ag > 0 ? 1 : 0 }) : null; return { ...e, c, pc, hAu: ex ? r1(e.Au * (ex.Au || 0) / 100) : null, hAg: ex ? r1(e.Ag * (ex.Ag || 0) / 100) : null }; });
   const canEdit = sh.status === 'Планируется';
   return `<div class="panel"><div class="pt"><h2>Оценка металла</h2><span class="badge grey">вместо спецификации</span><span class="muted small">примерные массы по собственникам; по ним отгрузка стоит в «Плане выхода металла»</span><span class="spacer"></span>${canEdit ? '<button class="btn sm" data-act="editEstimate">Изменить оценку</button>' : ''}</div>${es.length ? table({ id: 'shest', compact: true, rows, totals: rows.length > 1, cols: [
     { key: 'asset', label: 'Собственник', val: r => assetName(r.assetId) },
     { key: 'au', label: 'Au, оценка', num: true, sortVal: r => r.Au, render: r => fmtKg(r.Au), total: sumCol(r => r.Au) }, { key: 'ag', label: 'Ag, оценка', num: true, sortVal: r => r.Ag, render: r => fmtKg(r.Ag), total: sumCol(r => r.Ag) },
-    { key: 'hau', label: 'Выйдет Au', num: true, sortVal: r => r.hAu || 0, render: r => r.hAu != null ? fmtKg(r.hAu) : '—', total: sumCol(r => r.hAu || 0) }, { key: 'hag', label: 'Выйдет Ag', num: true, sortVal: r => r.hAg || 0, render: r => r.hAg != null ? fmtKg(r.hAg) : '—', total: sumCol(r => r.hAg || 0) },
+    { key: 'hau', label: 'К выходу Au', num: true, sortVal: r => r.hAu || 0, render: r => r.hAu != null ? fmtKg(r.hAu) : '—', total: sumCol(r => r.hAu || 0) }, { key: 'hag', label: 'К выходу Ag', num: true, sortVal: r => r.hAg || 0, render: r => r.hAg != null ? fmtKg(r.hAg) : '—', total: sumCol(r => r.hAg || 0) },
     { key: 'c', label: 'Договор для плана', sortable: false, render: r => r.c ? refLink('procContract', r.c.id, pcNo(r.c)) + (r.pc.exact ? '' : ` <span class="muted small">${r.pc.draft ? 'проект' : 'последний'}</span>`) : '<span class="neg">нет договора на этот вид сырья — в план не попадает</span>' },
   ] }) : '<div class="note warn small" style="margin:0">Оценка не заполнена — отгрузка не попадает в план выхода металла. Нажмите «Изменить оценку» или добавьте спецификацию.</div>'}</div>`;
 }
@@ -3065,7 +3084,7 @@ function formNewShipment() {
       const out = plan ? est.refresh(form, v.procId, v.productId, accD) : null;
       return routeRow + carWarn + `<div class="lr"><span>Статус после создания</span><b>${badge('Планируется')} <span class="muted" style="font-weight:400">· ${plan ? 'плановая, без спецификации' : 'фактическая, со спецификацией'}</span></b></div><div class="lr"><span>Плановая дата прибытия</span><b>${term && sentD ? fmtD(addDays(sentD, term.days)) + ` (срок ${term.days} дн.)` : '<span class="warn">срок доставки не найден — поле останется пустым</span>'}</b></div>
       <div class="lr"><span>Ожидаемая приёмка</span><b>${accD ? fmtD(accD) : '—'} <span class="muted" style="font-weight:400">· прибытие + ${lag} дн.</span></b></div>
-      ${plan ? `<div class="lr"><span>В плане выхода металла по оценке</span><b>Au ${fmtKg(out.Au)} · Ag ${fmtKg(out.Ag)} <span class="muted" style="font-weight:400">· после извлечения по договору</span></b></div>` : `<div class="lr"><span>Дальше</span><b>откроется форма спецификации: точные массы по собственникам</b></div>`}
+      ${plan ? `<div class="lr"><span>В плане выхода металла по оценке</span><b>Au ${fmtKg(out.Au)} · Ag ${fmtKg(out.Ag)} <span class="muted" style="font-weight:400">· ${out.note}</span></b></div>` : `<div class="lr"><span>Дальше</span><b>откроется форма спецификации: точные массы по собственникам</b></div>`}
       ${from && from.type === 'processor' ? `<div class="lr"><span>Откуда — локация переработчика</span><b class="warn">партии спишут металл со счёта своего собственника × ${esc(from.name)} (А4)</b></div>` : ''}`;
     },
     submit: (v, form) => {
@@ -3235,7 +3254,7 @@ function formAccept(sh) {
       let out = ''; let totalAcc = 0;
       Object.values(byC).forEach(({ c, lots: ls }) => {
         out += `<div class="lr"><span>Договор · ${esc([...new Set(ls.map(l => assetName(l.assetId)))].join(', '))}${' · ' + esc(ptName(ls[0].outputProductId))}</span><b>${esc(pcNo(c))}</b></div>`;
-        ls.forEach(l => { const cond = pickExtr(c.id, chemOf(l, 'our')); out += `<div class="lr"><span>${esc(l.id)} · ${esc(l.specNo || '')}: Au ${l.Au_conc_our} %, Ag ${l.Ag_conc_our} %</span><b>${cond ? 'извлечение ' + esc(extrLabel(cond)) : ''}</b></div>`; });
+        ls.forEach(l => { const cond = pickExtr(c.id, chemOf(l, 'our')); out += `<div class="lr"><span>${esc(l.id)} · ${esc(l.specNo || '')}: Au ${l.Au_conc_our} %, Ag ${l.Ag_conc_our} %</span><b>Au ${fmtKg(l.Au_mass_our)} · Ag ${fmtKg(l.Ag_mass_our)}</b></div>`; });
         const rules = rulesFor(c.id, ls[0].outputProductId, sh.productId); totalAcc += ls.length * rules.length;
         { const re = [...new Set(ls.flatMap(l => lotRuleErrors(l, rules)))]; if (re.length) out += `<div class="lr"><span>Правила договора для «${esc(ptName(ls[0].outputProductId))}»</span><b class="neg">${esc(re.join('; '))} — приёмка будет заблокирована</b></div>`; }
         const okLots = ls.filter(l => pickExtr(c.id, chemOf(l, 'our')));
@@ -3278,7 +3297,7 @@ function chemTable(l) {
     ${row('Ag: итоговый выход', c => c === 'our' ? l.Ag_yield_plan : l['Ag_yield_' + c], fmtG)}
     <tr><td>Спецификация</td><td>${esc(l.specOur || '—')}</td><td>${esc(l.specProc || '—')}</td><td>${esc(l.specArb || '—')}</td><td class="muted">${l.finalConfirmed ? 'источник: ' + sourceName(l.finalSource) : '—'}</td></tr>
   </tbody></table></div>
-  <div class="small muted" style="margin-top:6px">Для разреза «наша» в строке «итоговый выход» показан плановый выход (масса × извлечение планового условия). Пороги арбитража: Au ${th[0].value} п.п., Ag ${th[1].value} п.п. концентрации ${stage('q', 'единицы порога — [Дополнить] в ТЗ')}.</div>`;
+  <div class="small muted" style="margin-top:6px">Для разреза «наша» в строке «итоговый выход» показан плановый выход — масса по нашей химии, как вбита. Пороги арбитража: Au ${th[0].value} п.п., Ag ${th[1].value} п.п. концентрации ${stage('q', 'единицы порога — [Дополнить] в ТЗ')}.</div>`;
 }
 function viewLot(id) {
   const l = lot(id); if (!l) return notFound('Партия'); if (!canSee(l.groupId)) return noAccess('Партия');
@@ -3305,9 +3324,8 @@ function viewLot(id) {
     { l: 'Происхождение металла', v: `${originCell(l.assetId, l.sourceId)} <span class="muted small">→ счёт «${VAT_NAME(isVat(l.assetId, l.sourceId))}»</span>` },
   ], 'c3')}</div>`;
   let body = '';
-  if (t.cur === 'main') body = shipBlock + `<div class="panel"><div class="pt"><h2>Договор, извлечение и выход</h2></div>${fields([
+  if (t.cur === 'main') body = shipBlock + `<div class="panel"><div class="pt"><h2>Договор и выход</h2></div>${fields([
     { l: 'Договор переработки', v: pc ? refLink('procContract', pc.id, pcNo(pc)) + ' <span class="muted small">зафиксирован при приёмке</span>' : '<span class="muted">фиксируется при приёмке</span>' },
-    { l: 'Извлечение по договору (для плана)', v: l.extrPlan ? esc(extrLabel(l.extrPlan)) : null },
     { l: 'Плановый выход Au / Ag', v: `${fmtKg(l.Au_yield_plan)} / ${fmtKg(l.Ag_yield_plan)}` }, { l: 'Итоговый выход Au / Ag', v: l.finalConfirmed ? `<b>${fmtKg(l.Au_yield_final)} / ${fmtKg(l.Ag_yield_final)}</b>` : null },
     { l: 'Требуется арбитраж', v: l.arbitrationRequired ? '<span class="badge amber">да</span>' : yesNo(false) }, { l: 'Итоговые показатели подтверждены', v: l.finalConfirmed ? `<span class="chk">✓ ${esc(user(l.confirmedBy).name)}, ${fmtD(l.confirmedAt)}, источник: ${sourceName(l.finalSource)}</span>` : yesNo(false) },
     { l: 'Завершение переработки: план / факт', v: `${fmtD(l.endPlan)} / ${fmtD(l.endFact)}` },
@@ -3498,7 +3516,7 @@ function viewProcContract(id) {
   <div class="panel">${fields([{ l: 'Номер договора (системный)', v: `<b>${esc(pcSysNo(c))}</b>` }, { l: 'Номер по печатной версии', v: c.no ? esc(c.no) : null }, { l: 'Доп. соглашение', v: c.ds ? esc(c.ds) : null },
     { l: 'Собственник', v: esc(assetName(c.assetId)) }, { l: 'Переработчик', v: esc(procName(c.procId)) + ` <span class="muted">(${isRefinery(c.procId) ? 'АЗ' : 'промежуточный'})</span>` }, { l: 'Виды сырья', v: esc(pcProductNames(c)) },
     { l: 'Дата заключения', v: c.signed ? fmtD(c.signed) : null }, { l: 'Период действия', v: c.dateFrom || c.dateTo ? `${fmtD(c.dateFrom)} – ${fmtD(c.dateTo)}` : null }, { l: 'Файл договора', v: c.file ? `<span class="att-file" title="вложение (имитация)">${ICON_CLIP}${esc(c.file)}</span>` : null },
-    { l: 'Извлечение для плана', v: exL ? esc(exL) + (METALS.some(m => contractExtr(c, m) == null) ? ' <span class="muted small">остальное — без потерь</span>' : '') : '<span class="muted">не задано — плановый выход считается без потерь</span>' },
+    { l: 'Извлечение для плановых отгрузок', v: exL ? esc(exL) + ' <span class="muted small">на него умножается оценка плановой отгрузки; к фактическим не применяется</span>' : '<span class="muted">не задано — к выходу идёт то, что вбито</span>' },
     prevC ? { l: 'Прежний договор', v: refLink('procContract', prevC.id, pcNo(prevC)) + ' ' + badge(prevC.status) } : null, nextC.length ? { l: 'Следующая редакция', v: nextC.map(x => refLink('procContract', x.id, pcNo(x)) + ' ' + badge(x.status)).join('<br>') } : null,
     c.comment ? { l: 'Комментарий', v: esc(c.comment), span: 3 } : null])}</div>
   ${t.html}${body}`;
@@ -4317,8 +4335,8 @@ function formProcContract(c) {
       { name: 'file', label: 'Файл договора', type: 'file', value: c ? c.file || '' : '' },
       { name: 'dateFrom', label: 'Действует с', type: 'date', value: c ? c.dateFrom || '' : DB.today },
       { name: 'dateTo', label: 'Действует по', type: 'date', value: c ? c.dateTo || '' : addDays(DB.today, 364) },
-      { name: 'extrAu', label: 'Извлечение Au, %', type: 'number', step: '0.01', min: 0, max: 100, value: c ? c.extrAu : null, hint: 'необязательно; нужно плану выхода металла' },
-      { name: 'extrAg', label: 'Извлечение Ag, %', type: 'number', step: '0.01', min: 0, max: 100, value: c ? c.extrAg : null, hint: 'пусто — план считается без потерь' },
+      { name: 'extrAu', label: 'Извлечение Au, %', type: 'number', step: '0.01', min: 0, max: 100, value: c ? c.extrAu : null, hint: 'необязательно; только для оценки плановых отгрузок' },
+      { name: 'extrAg', label: 'Извлечение Ag, %', type: 'number', step: '0.01', min: 0, max: 100, value: c ? c.extrAg : null, hint: 'пусто — к выходу идёт то, что вбито; к фактическим не применяется' },
       { name: 'comment', label: 'Комментарий', type: 'textarea', value: c ? c.comment : '', full: true }],
     submit: v => {
       ['signed', 'dateFrom', 'dateTo'].forEach(k => { if (!v[k]) v[k] = null; });
@@ -4877,10 +4895,10 @@ const ARCH_TABLES = [
   { key: 'lists', name: 'Списки значений', sec: 'refs', stage: 'mvp1', single: true, desc: 'Перечисления для полей-выборов (статусы, типы, формы продажи…). В ELMA365 — поля типа «Категория».', fields: [{ k: 'name', l: 'Список', t: 'str', key: true }, { k: 'values', l: 'Значения', t: 'text', key: true }] },
 
   /* ---------- переработка ---------- */
-  { key: 'procContracts', name: 'Договоры переработки', sec: 'proc', stage: 'mvp1', desc: 'Собственник × переработчик × виды сырья × период (ТЗ «Договоры» v1.3.4). Содержит правила начисления. Договор для партии ищется по дате приёмки среди действующих и архивных; новые условия — новая запись копированием.', fields: [{ k: 'id', l: 'Номер договора (системный ДПР-NNNN)', t: 'id', key: true }, { k: 'no', l: 'Номер по печатной версии', t: 'str', key: true }, { k: 'ds', l: 'Доп. соглашение', t: 'str' }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Проект · Действующий · Архивный · Отменённый', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productIds', l: 'Виды сырья', t: 'list', ref: 'productTypes', key: true }, { k: 'signed', l: 'Дата заключения', t: 'date' }, { k: 'dateFrom', l: 'Действует с', t: 'date', key: true }, { k: 'dateTo', l: 'Действует по', t: 'date', key: true }, { k: 'file', l: 'Файл договора', t: 'file' }, { k: 'prevId', l: 'Прежний договор (источник копии)', t: 'str' }, { k: 'extrAu', l: 'Извлечение Au, % (необязательно, для плана)', t: 'pct' }, { k: 'extrAg', l: 'Извлечение Ag, % (необязательно, для плана)', t: 'pct' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }, { k: 'comment', l: 'Комментарий', t: 'text' }] },
+  { key: 'procContracts', name: 'Договоры переработки', sec: 'proc', stage: 'mvp1', desc: 'Собственник × переработчик × виды сырья × период (ТЗ «Договоры» v1.3.4). Содержит правила начисления. Договор для партии ищется по дате приёмки среди действующих и архивных; новые условия — новая запись копированием.', fields: [{ k: 'id', l: 'Номер договора (системный ДПР-NNNN)', t: 'id', key: true }, { k: 'no', l: 'Номер по печатной версии', t: 'str', key: true }, { k: 'ds', l: 'Доп. соглашение', t: 'str' }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Проект · Действующий · Архивный · Отменённый', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productIds', l: 'Виды сырья', t: 'list', ref: 'productTypes', key: true }, { k: 'signed', l: 'Дата заключения', t: 'date' }, { k: 'dateFrom', l: 'Действует с', t: 'date', key: true }, { k: 'dateTo', l: 'Действует по', t: 'date', key: true }, { k: 'file', l: 'Файл договора', t: 'file' }, { k: 'prevId', l: 'Прежний договор (источник копии)', t: 'str' }, { k: 'extrAu', l: 'Извлечение Au, % (необязательно; только для оценки плановых отгрузок)', t: 'pct' }, { k: 'extrAg', l: 'Извлечение Ag, % (необязательно; только для оценки плановых отгрузок)', t: 'pct' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }, { k: 'comment', l: 'Комментарий', t: 'text' }] },
   { key: 'rules', name: 'Правила начислений', sec: 'proc', stage: 'mvp1', desc: 'График начисления металла на счёт: доля от массы по нашей химии и срок (рабочие или календарные дни) после приёмки в переработку. К партии применяются правила с её типом выходной продукции и видом сырья (пусто — для всех видов сырья договора); в каждом таком наборе ровно одно финальное правило на металл.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'contractId', l: 'Договор переработки', t: 'ref', ref: 'procContracts', key: true }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'prelim · final', key: true }, { k: 'seq', l: 'Порядковый номер', t: 'num' }, { k: 'days', l: 'Срок, дней', t: 'num', key: true }, { k: 'dayUnit', l: 'Дни', t: 'enum', vals: 'work (рабочие) · cal (календарные)', key: true }, { k: 'outputProductId', l: 'Тип выходной продукции (обязателен, по умолчанию АДМ)', t: 'ref', ref: 'productTypes', key: true }, { k: 'productIds', l: 'Вид сырья (пусто — все виды сырья договора)', t: 'list', ref: 'productTypes' }, { k: 'share', l: 'Доля от массы по нашей химии, %', t: 'pct', key: true }] },
   { key: 'shipments', name: 'Отгрузки МПФ', sec: 'proc', stage: 'mvp1', desc: 'Физическая отправка сырья (или с промежуточного передела) переработчику. Собственника у отгрузки нет — он задаётся в каждой партии; в одной отгрузке могут быть партии разных собственников и несколько спецификаций.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Отправлена · Прибыла · В переработке · Завершена переработка · Отмена отправки', key: true }, { k: 'groupId', l: 'Группа собственников (от отправителя)', t: 'ref', ref: 'groups' }, { k: 'fromLocId', l: 'Откуда', t: 'ref', ref: 'locations', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productId', l: 'Вид сырья', t: 'ref', ref: 'productTypes', key: true }, { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'sentPlan', l: 'Отправка план', t: 'date' }, { k: 'sentFact', l: 'Отправка факт', t: 'date', key: true }, { k: 'arrPlan', l: 'Прибытие план', t: 'date' }, { k: 'arrFact', l: 'Прибытие факт', t: 'date' }, { k: 'kind', l: 'Вид: плановая (оценка) · фактическая (спецификация)', t: 'enum', vals: 'plan · fact', key: true }, { k: 'estimate', l: 'Оценка металла у плановой: собственник · Au, г · Ag, г', t: 'list', ref: 'assets' }, { k: 'acceptLagDays', l: 'Срок приёмки, дней от прибытия (для плана)', t: 'num', key: true }, { k: 'acceptPlan', l: 'Приёмка в переработку план', t: 'date' }, { k: 'acceptFact', l: 'Приёмка факт', t: 'date', key: true }, { k: 'endPlan', l: 'Завершение переработки план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'docs', l: 'Документы', t: 'list' }, { k: 'managerId', l: 'Ответственный', t: 'ref', ref: 'users' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
-  { key: 'lots', name: 'Партии', sec: 'proc', stage: 'mvp1', desc: 'Единица учёта внутри отгрузки: спецификация × собственник. Своя химия (наша, переработчика, арбитраж, итог), плановый и итоговый выход, свой договор переработки. Спецификация на нескольких собственников = несколько партий с одинаковыми реквизитами и долями в %.', fields: [{ k: 'id', l: 'Номер (отгрузка/№)', t: 'id', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments', key: true }, { k: 'assetId', l: 'Собственник партии', t: 'ref', ref: 'assets', key: true }, { k: 'specNo', l: '№ спецификации (документ ГОКа)', t: 'str', key: true }, { k: 'shareAu', l: 'Доля собственника в спецификации Au, %', t: 'num' }, { k: 'shareAg', l: 'Доля собственника в спецификации Ag, %', t: 'num' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'как у отгрузки', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num', key: true }, { k: 'procContractId', l: 'Договор переработки (по собственнику партии, фиксируется при приёмке)', t: 'ref', ref: 'procContracts', key: true }, { k: 'extrPlan', l: 'Извлечение по договору: Au %, Ag % (по нашей химии)', t: 'calc', key: true }, { k: 'finalConfirmed', l: 'Итог подтверждён', t: 'bool', key: true }, { k: 'finalSource', l: 'Источник итога', t: 'enum', vals: 'our · proc · arb' }, { k: 'arbitrationRequired', l: 'Требуется арбитраж', t: 'bool' }, { k: 'endPlan', l: 'Завершение план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'specOur', l: 'Наша спецификация', t: 'file' }, { k: 'specProc', l: 'Спецификация приёмки', t: 'file' }, { k: 'specArb', l: 'Заключение арбитража', t: 'file' }, { k: 'docs', l: 'Документы по партии', t: 'list' }, { k: 'confirmedBy', l: 'Кто подтвердил итог', t: 'ref', ref: 'users' }, { k: 'confirmedAt', l: 'Когда подтверждён', t: 'date' }, ...LOT_METAL_FIELDS(), { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
+  { key: 'lots', name: 'Партии', sec: 'proc', stage: 'mvp1', desc: 'Единица учёта внутри отгрузки: спецификация × собственник. Своя химия (наша, переработчика, арбитраж, итог), плановый и итоговый выход, свой договор переработки. Спецификация на нескольких собственников = несколько партий с одинаковыми реквизитами и долями в %.', fields: [{ k: 'id', l: 'Номер (отгрузка/№)', t: 'id', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments', key: true }, { k: 'assetId', l: 'Собственник партии', t: 'ref', ref: 'assets', key: true }, { k: 'specNo', l: '№ спецификации (документ ГОКа)', t: 'str', key: true }, { k: 'shareAu', l: 'Доля собственника в спецификации Au, %', t: 'num' }, { k: 'shareAg', l: 'Доля собственника в спецификации Ag, %', t: 'num' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'как у отгрузки', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num', key: true }, { k: 'procContractId', l: 'Договор переработки (по собственнику партии, фиксируется при приёмке)', t: 'ref', ref: 'procContracts', key: true }, { k: 'extrPlan', l: 'Плановое извлечение (с v1.9.8 всегда 100 %: к выходу — масса по нашей химии)', t: 'calc' }, { k: 'finalConfirmed', l: 'Итог подтверждён', t: 'bool', key: true }, { k: 'finalSource', l: 'Источник итога', t: 'enum', vals: 'our · proc · arb' }, { k: 'arbitrationRequired', l: 'Требуется арбитраж', t: 'bool' }, { k: 'endPlan', l: 'Завершение план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'specOur', l: 'Наша спецификация', t: 'file' }, { k: 'specProc', l: 'Спецификация приёмки', t: 'file' }, { k: 'specArb', l: 'Заключение арбитража', t: 'file' }, { k: 'docs', l: 'Документы по партии', t: 'list' }, { k: 'confirmedBy', l: 'Кто подтвердил итог', t: 'ref', ref: 'users' }, { k: 'confirmedAt', l: 'Когда подтверждён', t: 'date' }, ...LOT_METAL_FIELDS(), { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
   { key: 'accruals', name: 'Начисления', sec: 'proc', stage: 'mvp1', desc: 'Плановые и фактические начисления металла на учётный счёт по партии и правилу; исполненное начисление порождает транзакцию.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'lotId', l: 'Партия', t: 'ref', ref: 'lots', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments' }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'prelim · final', key: true }, { k: 'seq', l: 'Очерёдность', t: 'num' }, { k: 'ruleId', l: 'Правило', t: 'ref', ref: 'rules' }, { k: 'share', l: 'Доля правила на момент приёмки, % («срез»)', t: 'pct' }, { k: 'accountId', l: 'Учётный счёт металла', t: 'ref', ref: 'accounts', key: true }, { k: 'planDate', l: 'Дата план', t: 'date', key: true }, { k: 'planMass', l: 'Масса план, г', t: 'num', key: true }, { k: 'calcMass', l: 'Расчётная масса (итог − предв.), г', t: 'num' }, { k: 'factDate', l: 'Дата факт', t: 'date' }, { k: 'factMass', l: 'Масса факт, г', t: 'num', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Ждёт итоговых показателей · Исполнено · Отменено', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets' }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors' }, { k: 'comment', l: 'Комментарий', t: 'text' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets' }] },
 
   /* ---------- реализация ---------- */
@@ -5192,6 +5210,14 @@ function viewMetalPlan() {
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.8', items: [
+    'Правило плана: сколько вбито — столько и к выходу',
+    'Фактическая отгрузка: процент извлечения не применяется нигде. Аванс = масса по нашей химии × доля, плановое финальное = масса минус авансы (как в ТЗ «Начисления»), фактическое финальное — по итоговым цифрам завода, потери уже внутри них',
+    'Плановая отгрузка: к выходу идёт вбитая оценка. Поля «Извлечение Au, %» и «Извлечение Ag, %» в договоре остаются необязательными и по умолчанию пустыми; если заполнить — оценка умножается на них',
+    'У партий убраны колонка и поле «Извлечение (план)»: плановый выход партии равен массе по нашей химии',
+    'В демоданных поля извлечения в договорах очищены',
+    'Данные версии 1.9.7 переносятся автоматически: у партий, по которым финальное ещё не исполнено, плановое финальное пересчитывается как масса минус авансы; исполненные начисления и остатки не меняются',
+  ] },
   { v: '1.9.7', items: [
     'При создании отгрузки выбирается вид: плановая или фактическая',
     'Плановая отгрузка — без спецификации: вместо неё вносится оценка (собственник, примерно Au и Ag). По оценке отгрузка стоит в «Плане выхода металла» и в прогнозе начислений с пометкой «оценка»; сроки и извлечение берутся из договора собственника с переработчиком',
