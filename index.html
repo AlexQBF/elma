@@ -130,6 +130,7 @@ h3{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.04
 .badge.blue{background:var(--accent-bg);color:var(--accent)}
 .badge.green{background:var(--green-bg);color:var(--green)}
 .badge.amber{background:var(--amber-bg);color:var(--amber)}
+.badge.plan{background:transparent;border:1px dashed var(--amber);color:var(--amber);padding:1px 7px}
 .badge.red{background:var(--red-bg);color:var(--red)}
 .badge.violet{background:var(--violet-bg);color:var(--violet)}
 .badge.grey{background:var(--grey-bg);color:#4b5563}
@@ -391,6 +392,7 @@ body.theme-elma .menu .hd{font-size:12px}
 /* плашки → текст */
 body.theme-elma .badge{background:none!important;color:#1f2937!important;padding:0;border-radius:0;font-weight:400;font-size:inherit}
 body.theme-elma .badge.outline{border:0}
+body.theme-elma .badge.plan{color:#9a5b00!important;border:0;border-bottom:1px dashed #c98a1a}
 body.theme-elma .metal{background:none;color:#1f2937;padding:0;font-weight:400;font-size:inherit}
 body.theme-elma .stage{background:none;color:#8c94a0;border:1px solid #dfe4ea;font-weight:400;letter-spacing:0;padding:0 5px;font-size:11px}
 body.theme-elma .neg{color:#c0392b;font-weight:400}
@@ -2680,6 +2682,8 @@ const STATUS_COLOR = {
   'Успешно': 'green', 'Неуспешно': 'red', 'Актуальна': 'green', 'Неактуальна': 'grey', 'Передан покупателю': 'green',
 };
 const badge = (s, extra = '') => `<span class="badge ${STATUS_COLOR[s] || 'violet'} ${extra}">${esc(s)}</span>`;
+/* v1.9.15: плановая отгрузка (статус «Планируется», спецификации ещё нет) — та же плашка статуса, но пунктирным контуром и со словом «Плановая». Ничего лишнего в строке не появляется */
+function shipBadge(sh) { return sh.status === 'Планируется' && noSpecShip(sh) ? '<span class="badge plan" title="Плановая отгрузка: статус «Планируется», спецификации ещё нет">Плановая</span>' : badge(sh.status); }
 const metalTag = m => `<span class="metal ${m}">${m}</span>`;
 const STAGE_TITLE = { mvp1: 'Предусмотрено ТЗ, этап MVP-1', mvp2: 'Предусмотрено ТЗ, этап MVP-2', after: 'После MVP — отложенная функция', proto: 'Предложено для удобства прототипа, в ТЗ не описано', q: 'Спорное допущение прототипа — требует подтверждения бизнесом' };
 const STAGE_LABEL = { mvp1: 'MVP-1', mvp2: 'MVP-2', after: 'После MVP', proto: 'Прототип', q: 'Допущение' };
@@ -2970,7 +2974,7 @@ function viewOverview() {
 function shipmentCols() {
   return [
     { key: 'id', label: 'Номер', render: r => `<b>${esc(r.id)}</b>`, cls: 'nowrap' },
-    { key: 'status', label: 'Статус', render: r => badge(r.status), sortVal: r => r.status },
+    { key: 'status', label: 'Статус', render: r => shipBadge(r), sortVal: r => r.status + (r.status === 'Планируется' && noSpecShip(r) ? ' 0' : ' 1') },
     { key: 'asset', label: 'Собственники', render: r => { const a = shipOwners(r); return a.length ? a.map(x => esc(assetName(x))).join('<br>') : '<span class="muted">партий нет</span>'; }, sortVal: r => shipOwnerNames(r), cls: 'nowrap' },
     { key: 'from', label: 'Откуда', render: r => locById(r.fromLocId).type === 'processor' ? `<span class="badge violet">${esc(locName(r.fromLocId))}</span>` : `${esc(locName(r.fromLocId).replace(/^Площадка:? /, ''))} <span class="muted small">площадка</span>`, sortVal: r => fromShort(r.fromLocId), cls: 'nowrap' },
     { key: 'stage', label: 'Схема', cls: 'nowrap', sortVal: r => shipmentStage(r).code, render: r => { const st = shipmentStage(r); return `<span class="badge ${st.code === 'direct' ? 'green' : 'violet'}" title="${esc(st.label)}">${esc(st.short)}</span>`; } },
@@ -2994,7 +2998,7 @@ function viewShipments() {
     rows, search: r => [r.id, shipOwnerNames(r), procName(r.procId), locName(r.fromLocId)].join(' '),
     filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'kind', label: 'Спецификация', options: [{ value: 'fact', label: 'есть' }, { value: 'plan', label: 'ещё нет (плановые)' }], get: r => noSpecShip(r) ? 'plan' : 'fact' }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => shipAssetsAll(r) }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => r.procId }, { key: 'product', label: 'Вид сырья', options: rawTypes().map(p => ({ value: p.id, label: p.name })), get: r => r.productId }],
     cols: shipmentCols(), rowHref: r => H.shipment(r.id), totals: true, defaultSort: { key: 'sent', dir: 'desc' },
-    kanban: { statuses: ['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки'], status: r => r.status, card: r => `<div class="kt"><span>${esc(r.id)}</span><span class="muted">${r.status === 'Планируется' ? 'план ' : ''}${fmtD(r.sentFact)}</span></div><div class="km">${esc(assetName(r.assetId))} → ${esc(procName(r.procId))}<br>${countLots(r).length} парт., Au ${fmtKg(lotSumOur(countLots(r), 'Au'))}, Ag ${fmtKg(lotSumOur(countLots(r), 'Ag'))}</div>` },
+    kanban: { statuses: ['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки'], status: r => r.status, card: r => `<div class="kt"><span>${esc(r.id)}</span><span class="muted">${r.status === 'Планируется' ? 'план ' : ''}${fmtD(r.sentFact)}</span></div><div class="km">${r.status === 'Планируется' && noSpecShip(r) ? '<span class="badge plan">Плановая</span> ' : ''}${esc(assetName(r.assetId))} → ${esc(procName(r.procId))}<br>${countLots(r).length} парт., Au ${fmtKg(lotSumOur(countLots(r), 'Au'))}, Ag ${fmtKg(lotSumOur(countLots(r), 'Ag'))}</div>` },
   });
 }
 function lotCols(opts = {}) {
@@ -3104,7 +3108,7 @@ function viewShipment(id) {
   if (t.cur === 'lots') body = `<div class="panel"><div class="pt"><h2>Партии</h2><span class="spacer"></span>${lotsHead(sh)}</div>${lots.length ? table({ id: 'shlots2', cols: lotCols({ withOrigin: true }), rows: lots, rowHref: r => H.lot(r.id), totals: true }) + lotsFoot(sh) : lotsEmpty(sh)}</div>`;
   if (t.cur === 'accr') body = accs.length ? `<div class="panel"><div class="pt"><h2>Начисления по всем партиям</h2></div>${table({ id: 'shaccr', cols: accrualCols({ withLot: true, withAsset: true, withOrigin: true }), rows: accs, rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER })}</div>` : forecastPanel(fc, sh);
   if (t.cur === 'hist') body = eventsPanel('shipment', id);
-  return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + esc(id), title: 'Отгрузка ' + esc(id), titleExtra: badge(sh.status) + (planShip && sh.status === 'Планируется' ? ' <span class="badge amber">плановая</span>' : ''), subtitle: `${esc(locName(sh.fromLocId))} → ${esc(procName(sh.procId))} · ${esc(productType(sh.productId).name)} · собственники: ${esc(shipOwnerNames(sh))} · ${sh.status === 'Планируется' ? 'план отправки ' + fmtD(sh.sentPlan) : 'отправлена ' + fmtD(sh.sentFact)}`, actions })}
+  return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + esc(id), title: 'Отгрузка ' + esc(id), titleExtra: shipBadge(sh), subtitle: `${esc(locName(sh.fromLocId))} → ${esc(procName(sh.procId))} · ${esc(productType(sh.productId).name)} · собственники: ${esc(shipOwnerNames(sh))} · ${sh.status === 'Планируется' ? 'план отправки ' + fmtD(sh.sentPlan) : 'отправлена ' + fmtD(sh.sentFact)}`, actions })}
   <div class="inline-kpi"><div>Партий<b>${countLots(sh).length}</b></div><div>Лигатурная масса<b>${fmtKg(ligOf(countLots(sh)))}</b></div><div>${planShip ? 'Au по плану' : 'Au по нашей химии'}<b>${planShip ? '~' : ''}${fmtKg(lotSumOur(countLots(sh), 'Au'))}</b></div><div>${planShip ? 'Ag по плану' : 'Ag по нашей химии'}<b>${planShip ? '~' : ''}${fmtKg(lotSumOur(countLots(sh), 'Ag'))}</b></div><div>Начислено факт<b>Au ${fmtKg(sum(accs.filter(a => a.metal === 'Au' && a.status === 'Исполнено'), a => a.factMass))} · Ag ${fmtKg(sum(accs.filter(a => a.metal === 'Ag' && a.status === 'Исполнено'), a => a.factMass))}</b></div></div>
   ${t.html}${body}`;
 }
@@ -3398,7 +3402,7 @@ function viewLots() {
   return listPage({
     id: 'lots', title: 'Партии', titleExtra: stage('mvp1'), subtitle: 'Учётные партии внутри отгрузок: четыре разреза химии, плановый и итоговый выход.',
     rows: vis.lots(), search: r => [r.id, assetName(r.assetId), procName(shipment(r.shipmentId).procId)].join(' '),
-    filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => r.assetId }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => shipment(r.shipmentId).procId }],
+    filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'spec', label: 'Спецификация', options: [{ value: 'fact', label: 'есть' }, { value: 'plan', label: 'ещё нет (по плану)' }], get: r => r.noSpec ? 'plan' : 'fact' }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => r.assetId }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => shipment(r.shipmentId).procId }],
     quick: [{ key: 'arb', label: 'Требуется арбитраж', test: r => r.arbitrationRequired && !r.finalConfirmed }, { key: 'noconf', label: 'Без итоговых показателей', test: r => r.status === 'Прибыла' && !r.finalConfirmed }],
     cols: lotCols({ withShipment: true }), rowHref: r => H.lot(r.id), totals: true, defaultSort: { key: 'id', dir: 'desc' },
   });
@@ -3543,7 +3547,13 @@ function viewAccruals() {
     cols: accrualCols({ withLot: true, withAsset: true }), rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER,
     kanban: { statuses: ['Планируется', 'Исполнено', 'Отменено'], status: r => r.status, card: r => `<div class="kt"><span>${esc(r.id)} ${metalTag(r.metal)}</span><span class="muted">${fmtD(r.planDate)}</span></div><div class="km">${r.type === 'prelim' ? 'предварительное' : 'финальное'} · ${fmtKg(r.factMass != null ? r.factMass : r.calcMass != null ? r.calcMass : r.planMass)}<br>${esc(r.lotId)} · ${esc(assetName(r.assetId))}</div>` },
     note: `<div class="note info small">Календарь по плановой дате и фильтр «Ожидает итоговых показателей» — представления MVP-2; здесь фильтр реализован быстрой кнопкой.</div>`,
-    after: (() => { const fc = forecastAccruals(sh => canSee(sh.groupId)); return fc.length ? `<div class="panel" style="margin-top:14px"><div class="pt"><h2>Прогноз начислений по отгрузкам до приёмки</h2><span class="badge grey">${fc.length} · виртуальные</span><span class="muted small">плановые, отправленные и прибывшие отгрузки: от ожидаемой даты приёмки по правилам действующего договора (если его на эту дату ещё нет — последнего); в базе не хранятся, при приёмке заменяются плановыми начислениями</span></div>${table({ id: 'accrfc', compact: true, cols: forecastCols({ withLot: true, withAsset: true }), rows: fc, totals: true, defaultSort: { key: 'planDate', dir: 'asc' } })}${planGapsNote(sh => canSee(sh.groupId))}</div>` : planGapsNote(sh => canSee(sh.groupId)); })(),
+    after: (() => {   // v1.9.15: настоящие начисления появляются только при приёмке. До неё — прогноз; по плановым партиям он нужен плану выхода металла, а здесь по умолчанию скрыт
+      const all = forecastAccruals(sh => canSee(sh.groupId)); if (!all.length) return planGapsNote(sh => canSee(sh.groupId));
+      const st = UI.filters.accrfc || (UI.filters.accrfc = { q: '' }), kind = st.kind || 'spec';
+      const nSpec = all.filter(f => !f.estimate).length, nPlan = all.length - nSpec, fc = kind === 'spec' ? all.filter(f => !f.estimate) : kind === 'plan' ? all.filter(f => f.estimate) : all;
+      const seg = (v, label, n) => `<button class="btn sm ${kind === v ? 'on' : ''}" data-filter-set="accrfc|kind|${v}">${label} <span class="muted">${n}</span></button>`;
+      return `<div class="panel" style="margin-top:14px"><div class="pt"><h2>Прогноз начислений по отгрузкам до приёмки</h2><div class="btn-group" style="flex:none">${seg('spec', 'Со спецификацией', nSpec)}${seg('plan', 'По плану', nPlan)}${seg('all', 'Все', all.length)}</div></div><div class="muted small" style="margin:-2px 0 8px">Виртуальные: в базе не хранятся, при приёмке заменяются начислениями. Считаются от ожидаемой даты приёмки по правилам договора.</div>${table({ id: 'accrfc', compact: true, cols: forecastCols({ withLot: true, withAsset: true }), rows: fc, totals: true, defaultSort: { key: 'planDate', dir: 'asc' }, empty: kind === 'spec' ? 'По партиям со спецификацией прогноза нет' : 'Нет записей' })}${planGapsNote(sh => canSee(sh.groupId))}</div>`;
+    })(),
   });
 }
 function viewAccrual(id) {
@@ -5357,6 +5367,11 @@ function viewMetalPlan() {
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.15', items: [
+    'Плановую отгрузку видно сразу: у неё плашка статуса пунктиром и со словом «Плановая» — в списке, в карточке и в канбане',
+    'В разделе «Начисления» прогноз по умолчанию показывает только партии со спецификацией; плановые включаются переключателем',
+    'В разделе «Партии» появился отбор «Спецификация: есть / ещё нет (по плану)»',
+  ] },
   { v: '1.9.14', items: [
     'Вместо «примерно» — слова заказчика: отгрузка «плановая», партия «по плану», кнопки «Внести по плану» и «Изменить план»',
     'В плановой отгрузке может быть несколько партий одного собственника и происхождения — каждая строка отдельная партия',
