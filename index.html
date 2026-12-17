@@ -3273,13 +3273,13 @@ function formAddSpec(sh) {
     note: plans.length ? `<div class="note info small">По плану в этой отгрузке партий: ${plans.length} — лигатура ${fmtKg(ligOf(plans))}, Au ${fmtKg(lotSumOur(plans, 'Au'))}, Ag ${fmtKg(lotSumOur(plans, 'Ag'))}. По спецификации заведутся свои партии; плановые останутся как план.</div>` : '',
     fields: [
       { type: 'row', cols: '1fr 1fr', fields: [
-        { name: 'specNo', label: '№ спецификации', type: 'text', value: `СП-${sh.id.replace('ОТ-', '')}-${n}`, required: true },
-        { name: 'spec', label: 'Файл спецификации', type: 'file', value: `Спецификация ${sh.id}-${n}.pdf` },
+        { name: 'specNo', label: '№ спецификации', type: 'text', value: '', required: true },
+        { name: 'spec', label: 'Файл спецификации', type: 'file', value: '' },
       ] },
       { type: 'row', label: 'Итого по спецификации', cols: '1.3fr 1fr 1fr 1fr 1fr', fields: [
-        { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', required: true, value: drafts.length ? (r1(sum(drafts, l => l.ligMass || 0)) || '') : 40000 },
-        { name: 'Au_mass', label: 'Au, г', type: 'grams', required: true, value: drafts.length ? r1(sum(drafts, l => l.Au_mass_our || 0)) : 28600 },
-        { name: 'Ag_mass', label: 'Ag, г', type: 'grams', required: true, value: drafts.length ? r1(sum(drafts, l => l.Ag_mass_our || 0)) : 9920 },
+        { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', required: true, value: drafts.length ? (r1(sum(drafts, l => l.ligMass || 0)) || '') : '' },
+        { name: 'Au_mass', label: 'Au, г', type: 'grams', required: true, value: drafts.length ? r1(sum(drafts, l => l.Au_mass_our || 0)) : '' },
+        { name: 'Ag_mass', label: 'Ag, г', type: 'grams', required: true, value: drafts.length ? r1(sum(drafts, l => l.Ag_mass_our || 0)) : '' },
         { name: 'Au_conc', label: 'Au, % <span class="muted small">(расч.)</span>', type: 'number', step: '0.01' },
         { name: 'Ag_conc', label: 'Ag, % <span class="muted small">(расч.)</span>', type: 'number', step: '0.01' },
       ] },
@@ -5393,6 +5393,9 @@ function viewMetalPlan() {
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.19', items: [
+    'Форма «Добавить спецификацию» открывается пустой: номер, файл, итоговые массы и граммы в строке больше не подставляются. Собственник и происхождение по-прежнему выбраны по умолчанию',
+  ] },
   { v: '1.9.18', items: [
     'Из раздела «Начисления» убран нижний блок «Прогноз начислений по отгрузкам до приёмки»: в разделе остались только настоящие начисления. Прогноз по непринятым отгрузкам смотрим в «Плане выхода металла» и в карточках отгрузки, партии и счёта',
   ] },
