@@ -1060,7 +1060,7 @@ function calcPlannedYield(lotObj) {
   METALS.forEach(m => { lotObj[m + '_yield_plan'] = ex ? r1(lotObj[m + '_mass_our'] * (ex[m] || 0) / 100) : null; });
 }
 /* v1.7: собственник — на партии. Отгрузка — физический документ; собственники отгрузки = собственники её партий */
-function shipAssets(sh) { return [...new Set(DB.lots.filter(l => l.shipmentId === sh.id && l.status !== 'Отмена отправки').map(l => l.assetId))]; }
+function shipAssets(sh) { return [...new Set(activeLotsOf(sh).map(l => l.assetId))]; }
 function shipAssetNames(sh) { const a = shipAssets(sh); return a.length ? a.map(assetName).join(', ') : '—'; }
 function shipOwners(sh) { return shipAssets(sh); }
 function shipOwnerNames(sh) { const a = shipOwners(sh); return a.length ? a.map(assetName).join(', ') : '—'; }
@@ -1107,14 +1107,16 @@ function setShipLag(sh, days) {
 /* v1.9.10: отгрузка без спецификации. Под капотом — те же партии, что и по спецификации: строка «собственник × происхождение» = партия,
    только с признаком noSpec: массы примерные, номера и файла спецификации нет, лигатура необязательна. По таким партиям отгрузка стоит
    в «Плане выхода металла». Приходит спецификация — партия уточняется на месте, номер партии сохраняется */
-function activeLotsOf(sh) { return DB.lots.filter(l => l.shipmentId === sh.id && l.status !== 'Отмена отправки'); }
+/* v1.9.16: плановая партия и партия по спецификации — разные записи одной отгрузки.
+   Пока спецификаций нет, отгрузка плановая и «живёт» плановыми партиями. С первой спецификацией она становится фактической:
+   работают только партии по спецификации (их заводят с нуля), а плановые остаются как план — для сравнения с фактом — и в расчёты больше не идут. */
+function shipIsFact(sh) { return DB.lots.some(l => l.shipmentId === sh.id && !l.noSpec); }
+function planSuperseded(l) { return !!l.noSpec && DB.lots.some(x => x.shipmentId === l.shipmentId && !x.noSpec); }   // плановая партия, у отгрузки которой уже есть спецификация
+function activeLotsOf(sh) { const fact = shipIsFact(sh); return DB.lots.filter(l => l.shipmentId === sh.id && l.status !== 'Отмена отправки' && (fact ? !l.noSpec : true)); }   // действующие партии: у фактической отгрузки — по спецификации, у плановой — плановые
 function draftLotsOf(sh) { return activeLotsOf(sh).filter(l => l.noSpec); }
 function isPlanShip(sh) { return draftLotsOf(sh).length > 0; }                                   // есть партии без спецификации
 const NO_SPEC_STATUSES = ['Планируется', 'Отмена отправки'];   // v1.9.11: всё, что доступно отгрузке и партии без спецификации
-function shipHasSpec(sh) {   // спецификация есть: хотя бы одна партия по спецификации и ни одной действующей партии без неё. У отменённой отгрузки смотрим все партии — они вернутся вместе с ней
-  const ls = DB.lots.filter(l => l.shipmentId === sh.id), live = sh.status === 'Отмена отправки' ? ls : ls.filter(l => l.status !== 'Отмена отправки');
-  return live.some(l => !l.noSpec) && !live.some(l => l.noSpec);
-}
+function shipHasSpec(sh) { return DB.lots.some(l => l.shipmentId === sh.id && !l.noSpec && (sh.status === 'Отмена отправки' || l.status !== 'Отмена отправки')); }   // есть действующая партия по спецификации (у отменённой отгрузки — любая: вернётся вместе с ней)
 function statusChoices(kind, rec) {   // ручная смена статуса: без спецификации — только «Планируется» и «Отмена отправки» (плюс текущий, чтобы он был виден)
   const all = STATUS_SETS[kind] || [];
   const lim = (kind === 'shipment' && !shipHasSpec(rec)) || (kind === 'lot' && rec.noSpec);
@@ -1172,6 +1174,7 @@ function removeDraftLot(l) {   // v1.9.14: плановая партия не п
 }
 function setDraftLots(sh, rows, strict) {   // «Партии по плану»: строки формы → плановые партии. Строка помнит свою партию (lotId)
   if (sh.status !== 'Планируется') throw new Error(`План правится, пока отгрузка в статусе «Планируется» (сейчас «${sh.status}»).`);
+  if (shipIsFact(sh)) throw new Error('План закрыт: в отгрузке уже есть партии по спецификации.');
   const drafts = draftLotsOf(sh), clean = checkDraftRows(sh.procId, rows, drafts.length > 0, strict);   // все строки убраны — плановые партии снимаются
   const used = new Set();
   clean.forEach(r => { const l = r.lotId && drafts.find(x => x.id === r.lotId); if (l) { r.lot = l; used.add(l); } });
@@ -1204,11 +1207,10 @@ function arriveShipment(sh, dateIso) {
 
 /* ---------- Приёмка в переработку (А5): фиксация договора, условия партий, плановые начисления ---------- */
 function acceptShipment(sh, dateIso) {
-  if (draftLotsOf(sh).length) throw new Error('В отгрузке есть плановые партии без спецификации — сначала добавьте спецификацию.');
   if (sh.status !== 'Прибыла') throw new Error(`Приёмка отмечается для отгрузки в статусе «Прибыла» (сейчас «${sh.status}»).`);
   if (dateIso > DB.today) throw new Error('Дата приёмки не может быть позже учётной даты.');
   if (sh.arrFact && dateIso < sh.arrFact) throw new Error(`Дата приёмки ${fmtD(dateIso)} раньше даты прибытия ${fmtD(sh.arrFact)}.`);
-  const lots = DB.lots.filter(l => l.shipmentId === sh.id);
+  const lots = DB.lots.filter(l => l.shipmentId === sh.id && !l.noSpec);   // плановые партии в приёмке не участвуют
   if (!lots.length) throw new Error('В отгрузке нет партий. Сначала добавьте партии по спецификации (А1), затем отмечайте приёмку.');
   const plan = [];   // договор подбирается по собственнику каждой партии (v1.7): в одной отгрузке партии разных собственников — разные договоры
   for (const l of lots) {
@@ -1304,8 +1306,8 @@ function completeLotIfDone(l) { // А9
     l.status = 'Завершена переработка';
     l.endFact = finals.map(a => a.factDate).sort().pop();
     const sh = shipment(l.shipmentId);
-    const lots = DB.lots.filter(x => x.shipmentId === sh.id);
-    if (lots.every(x => x.status === 'Завершена переработка')) { sh.status = 'Завершена переработка'; sh.endFact = lots.map(x => x.endFact).sort().pop(); }
+    const lots = DB.lots.filter(x => x.shipmentId === sh.id && !x.noSpec && x.status !== 'Отмена отправки');   // v1.9.16: плановые и отменённые партии завершению не мешают
+    if (lots.length && lots.every(x => x.status === 'Завершена переработка')) { sh.status = 'Завершена переработка'; sh.endFact = lots.map(x => x.endFact).sort().pop(); }
   }
 }
 
@@ -1359,7 +1361,7 @@ function createShipment(data) {
 function planArrival(sh, dateIso) { const term = DB.deliveryTerms.find(t => t.fromLocId === sh.fromLocId && t.toLocId === (locOfProcessor(sh.procId) || {}).id && t.method === (sh.method || 'Автотранспорт')); return term && dateIso ? addDays(dateIso, term.days) : null; }
 function dispatchShipment(sh, dateIso) { // отгрузка в «Планируется» (со спецификацией) отправлена: факт отправки открывается для редактирования
   if (sh.status !== 'Планируется') throw new Error(`Отправка отмечается для отгрузки в статусе «Планируется» (сейчас «${sh.status}»).`);
-  if (!shipHasSpec(sh)) { const dr = draftLotsOf(sh); throw new Error(dr.length ? `Сначала добавьте спецификацию на плановые партии (${dr.map(l => l.id + ' ' + assetName(l.assetId)).join(', ')}) или уберите их: без спецификации отгрузку нельзя отметить отправленной.` : 'Сначала добавьте спецификацию: без неё отгрузку нельзя отметить отправленной.'); }   // v1.9.11: и когда партий нет совсем
+  if (!shipHasSpec(sh)) { const dr = draftLotsOf(sh); throw new Error('Сначала добавьте спецификацию: без неё отгрузку нельзя отметить отправленной.' + (dr.length ? ' Сейчас в отгрузке только плановые партии.' : '')); }   // v1.9.11: и когда партий нет совсем
   if (dateIso > DB.today) throw new Error('Фактическая дата отправки не может быть позже учётной даты.');
   sh.sentFact = dateIso; sh.status = 'Отправлена'; sh.arrPlan = planArrival(sh, dateIso) || sh.arrPlan;
   DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => { if (l.noSpec) return; l.status = 'Отправлена'; postLot(l); });
@@ -1414,7 +1416,8 @@ function addLot(sh, chem) {
   if (!asset(assetId)) throw new Error('Не указан собственник партии.');
   if (!hasAnyProcContract(assetId, sh.procId)) throw new Error(`Нет договора переработки: собственник ${assetName(assetId)}, переработчик ${procName(sh.procId)}. Сначала заведите договор (достаточно статуса «Проект»).`);   // ДП-12: проверяется только наличие, не период и не вид сырья
   { const from = locById(sh.fromLocId); if (from.type === 'processor' && !chem.noSpec) { METALS.forEach(m => { const mass = chem[m + '_mass'] != null ? chem[m + '_mass'] : r1((chem.ligMass || 0) * (chem[m + '_conc'] || 0) / 100); if (mass > 0) { const acc = findAccountByLoc(assetId, sh.fromLocId, m, isVat(assetId, chem.sourceId)); const avail = acc ? acc.balance : 0; if (mass > avail + 0.05) throw new Error(`${m}: по нашей химии в партии ${fmtKg(mass)}, а на счёте ${assetName(assetId)} × ${from.name} только ${fmtKg(avail)}. С промежуточного переработчика нельзя отправить больше, чем начислено (А4).`); } }); } }
-  const n = Math.max(0, ...DB.lots.filter(l => l.shipmentId === sh.id).map(l => Number(String(l.id).split('/').pop()) || 0)) + 1;   // номер не повторяется, даже если строку без спецификации убрали
+  const tails = DB.lots.filter(l => l.shipmentId === sh.id).map(l => String(l.id).split('/').pop());
+  const n = chem.noSpec ? 'П' + (Math.max(0, ...tails.filter(x => /^П[0-9]+$/.test(x)).map(x => Number(x.slice(1)))) + 1) : Math.max(0, ...tails.filter(x => /^[0-9]+$/.test(x)).map(Number)) + 1;   // номер не повторяется, даже если строку без спецификации убрали
   const specNo = chem.noSpec ? '' : chem.specNo || `СП-${sh.id.replace('ОТ-', '')}-${specsOf(sh.id).length + 1}`;
   const l = { id: into ? into.id : sh.id + '/' + n, noSpec: !!chem.noSpec, shipmentId: sh.id, assetId, groupId: asset(assetId).groupId, sourceId: resolveSource(assetId, chem.sourceId), status: sh.status === 'Отмена отправки' ? 'Отмена отправки' : sh.status, outputProductId: sh.outputProductId, ligMass: chem.ligMass, procContractId: null, extrPlan: null, finalConfirmed: false, finalSource: null, arbitrationRequired: false, endPlan: null, endFact: null, specNo, specOur: chem.noSpec ? '' : chem.specOur || `Спецификация ${specNo}.pdf`, shareAu: chem.shareAu != null ? chem.shareAu : 100, shareAg: chem.shareAg != null ? chem.shareAg : 100, docs: [] };
   if (!sh.groupId) sh.groupId = l.groupId;
@@ -1821,9 +1824,9 @@ function changeShipment(sh, data, reason) { // ключевые поля (А38) 
   delete sh.assetId;
   const keyChanged = ['procId', 'productId'].some(k => before[k] !== sh[k]);
   const contracts = {};                             // по партиям: договор подбирается по собственнику партии (v1.7)
-  if (!isAccepted(sh) && before.procId !== sh.procId) { const miss = DB.lots.filter(x => x.shipmentId === sh.id && x.status !== 'Отмена отправки' && !hasAnyProcContract(x.assetId, sh.procId)); if (miss.length) { const who = [...new Set(miss.map(x => assetName(x.assetId)))].join(', '), pn = procName(sh.procId); Object.assign(sh, before); throw new Error(`Нет договора переработки: собственник ${who}, переработчик ${pn}. Сначала заведите договор — изменение отклонено.`); } }   // ДП-12
+  if (!isAccepted(sh) && before.procId !== sh.procId) { const miss = activeLotsOf(sh).filter(x => !hasAnyProcContract(x.assetId, sh.procId)); if (miss.length) { const who = [...new Set(miss.map(x => assetName(x.assetId)))].join(', '), pn = procName(sh.procId); Object.assign(sh, before); throw new Error(`Нет договора переработки: собственник ${who}, переработчик ${pn}. Сначала заведите договор — изменение отклонено.`); } }   // ДП-12
   if (isAccepted(sh) && keyChanged) {               // отгрузка уже принята — нужен договор под новый ключ для каждой партии
-    for (const l of DB.lots.filter(x => x.shipmentId === sh.id && x.status !== 'Отмена отправки')) {
+    for (const l of DB.lots.filter(x => x.shipmentId === sh.id && x.status !== 'Отмена отправки' && !x.noSpec)) {
       const c = findProcContract(l.assetId, sh.procId, sh.productId, sh.acceptFact || sh.arrFact || DB.today);
       if (!c) { Object.assign(sh, before); throw new Error(`Нет действующего договора переработки ${assetName(l.assetId)} × ${procName(data.procId || sh.procId)} × ${productType(data.productId || sh.productId).name} на ${fmtD(sh.arrFact || DB.today)} (партия ${l.id}) — изменение отклонено.`); }
       contracts[l.id] = c;
@@ -1844,13 +1847,13 @@ function changeShipment(sh, data, reason) { // ключевые поля (А38) 
     a.assetId = lot(a.lotId).assetId; a.procId = sh.procId;
     if (keyChanged && isAccepted(sh)) { const acc = findOrCreateAccount(a.assetId, locOfProcessor(sh.procId).id, a.metal, isVat(a.assetId, lot(a.lotId).sourceId)); if (acc.id !== a.accountId) { const from = a.accountId; a.accountId = acc.id; (moved[from + '|' + acc.id] = moved[from + '|' + acc.id] || []).push(a); logEvent('accrual', a.id, `Перенацелено со счёта ${accountName(account(from))} на ${accountName(acc)} по изменению отгрузки ${sh.id}: ${reason}`); } postAccrual(a); }
   });
-  if (contract) DB.lots.filter(l => l.shipmentId === sh.id).forEach(replanAccruals);
+  if (contract) DB.lots.filter(l => l.shipmentId === sh.id && !l.noSpec).forEach(replanAccruals);
   recalcAllAccounts();
   const LBL = { procId: ['Переработчик', procName], productId: ['Вид сырья', v => productType(v).name], fromLocId: ['Откуда', locName], sentFact: ['Дата отправки (факт)', fmtD] };
   const diff = Object.keys(LBL).filter(k => before[k] !== sh[k]).map(k => `${LBL[k][0]}: ${LBL[k][1](before[k])} → ${LBL[k][1](sh[k])}`).join('; ');
   logEvent('shipment', sh.id, `Изменены ключевые поля — ${diff || 'без изменений'}. Причина: ${reason}. Партии и начисления перепроведены` + (contract ? `, договоры переработки: ${[...new Set(Object.values(contracts).map(pcNo))].join('; ')}` : ''));
   Object.keys(moved).forEach(k => { const [from, to] = k.split('|'); const list = moved[k]; const done = list.filter(a => a.status === 'Исполнено'); const txt = `${list.length} начислений по отгрузке ${sh.id}` + (done.length ? ` (исполнено ${done.length}: ${METALS.map(m => { const q = sum(done.filter(a => a.metal === m), a => a.factMass); return q ? fmtKg(q) + ' ' + m : null; }).filter(Boolean).join(', ')})` : ''); logEvent('account', from, `Снято: ${txt} перенесены на счёт ${accountName(account(to))} — изменение отгрузки: ${reason}`); logEvent('account', to, `Получено: ${txt} перенесены со счёта ${accountName(account(from))} — изменение отгрузки: ${reason}`); });
-  DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => logEvent('lot', l.id, `Перепроведён по изменению отгрузки ${sh.id}: ${diff}. Причина: ${reason}`));
+  DB.lots.filter(l => l.shipmentId === sh.id && !planSuperseded(l)).forEach(l => logEvent('lot', l.id, `Перепроведён по изменению отгрузки ${sh.id}: ${diff}. Причина: ${reason}`));
 }
 function setShipmentStatus(sh, status) { // администратор, MVP-1: статус как поле + каскад А3
   if (!NO_SPEC_STATUSES.includes(status) && !shipHasSpec(sh)) throw new Error('У отгрузки нет спецификации: без неё её нельзя отправить. Доступны только «Планируется» и «Отмена отправки».');   // v1.9.11
@@ -2086,7 +2089,7 @@ function emptyDB() {
     today: DEMO_TODAY, nowStamp: DEMO_TODAY + 'T09:00', currentUserId: 'U1',
     groups: [], assets: [], processors: [], carriers: [], locations: [], metals: [], productTypes: [], clients: [], users: [],
     deliveryTerms: [], arbThresholds: [], calendar: [], sources: [], schemaV: 19, params: { payTolerance: 100 },
-    procContracts: [], conditions: [], rules: [], m193: true, m194: true, m196: true, m197: true, m198: true, m1910: true, m1914: true,
+    procContracts: [], conditions: [], rules: [], m193: true, m194: true, m196: true, m197: true, m198: true, m1910: true, m1914: true, m1916: true,
     shipments: [], lots: [], accruals: [],
     deals: [], salesContracts: [], payments: [],
     accounts: [], transactions: [], transfers: [], limits: [], limitAdjustments: [],
@@ -2545,7 +2548,7 @@ const isElma = () => UI.theme === 'elma';
 /* ---------- хранение ---------- */
 function persist() { try { syncPlanExtr(); } catch (e) { } try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ db: DB, seq: SEQ, saved: new Date().toISOString() })); } catch (e) { } try { if (typeof schedulePush === 'function') schedulePush(); } catch (e) { } }
 function restore() {
-  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; migrate193(); migrate194(); migrate196(); migrate197(); migrate198(); migrate1910(); migrate1914(); try { syncPlanExtr(); } catch (e) { } return true; } catch (e) { return false; }
+  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; migrate193(); migrate194(); migrate196(); migrate197(); migrate198(); migrate1910(); migrate1914(); migrate1916(); try { syncPlanExtr(); } catch (e) { } return true; } catch (e) { return false; }
 }
 /* v1.9.3: данные, сохранённые версиями 1.9.0–1.9.2 — добавить «Сплав золотой» и пересчитать плановые предварительные начисления на новую базу (доля от массы по нашей химии) */
 function migrate193() {
@@ -2657,6 +2660,25 @@ function migrate1914() {
   DB.lots.forEach(l => { if (l.noSpec && !(l.planLog && l.planLog.length)) { l.planLog = [planSnap(l)]; l.planAt = null; } });
   DB.shipments.forEach(sh => { if (sh.status === 'Планируется' && !(sh.planLog && sh.planLog.length)) shipPlanPush(sh); });
   DB.m1914 = true;
+}
+/* v1.9.16: партии, которые в 1.9.10–1.9.15 были заменены спецификацией «на месте», разделяются на две записи:
+   плановая часть (из журнала плана) становится отдельной плановой партией, у партии по спецификации журнал плана убирается */
+function migrate1916() {
+  if (DB.m1916) return;
+  DB.lots.slice().forEach(l => {
+    if (l.noSpec || !(l.planLog && l.planLog.length)) return;
+    const p = lotPlan(l), sh = shipment(l.shipmentId);
+    if (p && sh) {
+      const tails = DB.lots.filter(x => x.shipmentId === sh.id).map(x => String(x.id).split('/').pop());
+      const np = Math.max(0, ...tails.filter(x => /^П[0-9]+$/.test(x)).map(x => Number(x.slice(1)))) + 1;
+      const pl = { id: sh.id + '/П' + np, noSpec: true, shipmentId: sh.id, assetId: p.assetId, groupId: (asset(p.assetId) || {}).groupId || l.groupId, sourceId: p.sourceId, status: sh.status === 'Отмена отправки' ? 'Отмена отправки' : 'Планируется', outputProductId: l.outputProductId, ligMass: p.lig == null ? null : p.lig, procContractId: null, extrPlan: null, finalConfirmed: false, finalSource: null, arbitrationRequired: false, endPlan: null, endFact: null, specNo: '', specOur: '', shareAu: 100, shareAg: 100, docs: [], planLog: l.planLog, planAt: l.planAt || null };
+      METALS.forEach(m => { pl[m + '_mass_our'] = p[m] || 0; pl[m + '_conc_our'] = p.lig > 0 ? r2((p[m] || 0) / p.lig * 100) : null; ['proc', 'arb', 'final'].forEach(c => { pl[m + '_conc_' + c] = null; pl[m + '_mass_' + c] = null; pl[m + '_yield_' + c] = null; }); pl[m + '_yield_plan'] = null; });
+      DB.lots.splice(DB.lots.indexOf(l), 0, pl);
+      logEvent('lot', pl.id, `v1.9.16: плановая часть партии ${l.id} выделена в отдельную плановую партию`);
+    }
+    delete l.planLog; delete l.planAt; delete l.specAt;
+  });
+  DB.m1916 = true;
 }
 function resetDemo(mode) { try { localStorage.removeItem(STORAGE_KEY); } catch (e) { } if (mode === 'clean') buildClean(); else buildDemo(); UI.savedAt = null; persist(); toast(mode === 'clean' ? 'Чистая система: справочники, договоры переработки и лимиты заведены, документов нет. Начните с отгрузки.' : 'Данные восстановлены в исходное состояние', 'ok', 7000); if (REMOTE_ENABLED && REMOTE.url && REMOTE.auto) remotePush({ all: true }); go('#/overview'); }
 
@@ -3004,9 +3026,9 @@ function viewShipments() {
 function lotCols(opts = {}) {
   return [
     { key: 'id', label: 'Партия', render: r => `<b>${esc(r.id)}</b>${r.arbitrationRequired && !r.finalConfirmed ? ' <span class="badge amber" title="Требуется арбитраж">арб.</span>' : ''}`, cls: 'nowrap' },
-    { key: 'status', label: 'Статус', render: r => badge(r.status), sortVal: r => r.status },
+    { key: 'status', label: 'Статус', render: r => lotBadge(r), sortVal: r => r.status + (r.noSpec ? ' 0' : ' 1') },
     ...(opts.withShipment ? [{ key: 'proc', label: 'Переработчик', val: r => procShort(shipment(r.shipmentId).procId), cls: 'nowrap' }] : []),
-    { key: 'spec', label: 'Спецификация', render: r => `<span title="${esc(r.specOur || '')}">${r.noSpec ? '<span class="badge amber small" title="спецификации ещё нет">по плану</span>' : esc(r.specNo || '—')}</span>${(r.shareAu != null && r.shareAu !== 100) || (r.shareAg != null && r.shareAg !== 100) ? ` <span class="muted small" title="доля собственника в спецификации">Au ${r2(r.shareAu)} % · Ag ${r2(r.shareAg)} %</span>` : ''}`, sortVal: r => r.specNo || '', cls: 'nowrap' },
+    { key: 'spec', label: 'Спецификация', render: r => `<span title="${esc(r.specOur || '')}">${r.noSpec ? '<span class="muted" title="плановая партия">нет</span>' : esc(r.specNo || '—')}</span>${(r.shareAu != null && r.shareAu !== 100) || (r.shareAg != null && r.shareAg !== 100) ? ` <span class="muted small" title="доля собственника в спецификации">Au ${r2(r.shareAu)} % · Ag ${r2(r.shareAg)} %</span>` : ''}`, sortVal: r => r.specNo || '', cls: 'nowrap' },
     { key: 'asset', label: 'Собственник', render: r => esc(assetName(r.assetId)) + (asset(r.assetId) && asset(r.assetId).external ? ' <span class="badge amber small">внешний</span>' : ''), sortVal: r => assetName(r.assetId), cls: 'nowrap' },
     ...(opts.withOrigin ? [{ key: 'origin', label: 'Происхождение', render: r => originCell(r.assetId, r.sourceId), sortVal: r => originName(r.sourceId), cls: 'nowrap' }] : []),
     { key: 'lig', label: 'Лиг. масса', num: true, sortVal: r => r.ligMass, render: r => fmtKg(r.ligMass), total: sumCol(r => lotCounts(r) ? r.ligMass || 0 : 0) },
@@ -3073,15 +3095,15 @@ function viewShipment(id) {
   const sh = shipment(id); if (!sh) return notFound('Отгрузка'); if (!canSee(sh.groupId)) return noAccess('Отгрузка');
   const lots = lotsOf(id); const accs = accrualsOfShip(id);
   const fc = ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status) ? forecastAccruals(x => x.id === sh.id) : [];
-  const t = tabs('ship_' + id, [{ key: 'main', label: 'Общее' }, { key: 'lots', label: 'Партии', count: lots.length }, { key: 'accr', label: accs.length ? 'Начисления' : 'Прогноз начислений', count: accs.length || fc.length }, { key: 'hist', label: 'История' }]);
+  const t = tabs('ship_' + id, [{ key: 'main', label: 'Общее' }, { key: 'lots', label: 'Партии', count: countLots(sh).length }, { key: 'accr', label: accs.length ? 'Начисления' : 'Прогноз начислений', count: accs.length || fc.length }, { key: 'hist', label: 'История' }]);
   const pc = sh.procContractId && procContract(sh.procContractId);
   const canCancel = ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status) && !accs.some(a => a.status === 'Исполнено');
   const canAddLot = ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status);
   const planShip = isPlanShip(sh), open = ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status);   // v1.9.7
   const actions = `<button class="btn" data-act="editShipment" ${sh.status === 'Отмена отправки' ? 'disabled' : ''}>Редактировать</button>` + actionsMenu([
     { hd: 'Переработка' },
-    { label: planShip ? 'Изменить план' : 'Внести партии по плану', act: 'editEstimate', tag: stage('mvp1'), disabled: sh.status !== 'Планируется' },
-    { label: 'Отметить отправку', act: 'dispatch', tag: stage('mvp1'), disabled: sh.status !== 'Планируется' || !shipHasSpec(sh), title: sh.status !== 'Планируется' ? 'Только для отгрузки в статусе «Планируется»' : planShip ? 'Сначала добавьте спецификацию на плановые партии или уберите их' : !shipHasSpec(sh) ? 'Сначала добавьте спецификацию' : '' },
+    { label: planShip ? 'Изменить план' : 'Внести партии по плану', act: 'editEstimate', tag: stage('mvp1'), disabled: sh.status !== 'Планируется' || shipIsFact(sh), title: shipIsFact(sh) ? 'План закрыт: в отгрузке уже есть спецификация' : '' },
+    { label: 'Отметить отправку', act: 'dispatch', tag: stage('mvp1'), disabled: sh.status !== 'Планируется' || !shipHasSpec(sh), title: sh.status !== 'Планируется' ? 'Только для отгрузки в статусе «Планируется»' : !shipHasSpec(sh) ? 'Сначала добавьте спецификацию' : '' },
     { label: 'Отметить прибытие', act: 'arrive', tag: stage('mvp1'), disabled: sh.status !== 'Отправлена' },
     { label: 'Принята в переработку', act: 'accept', tag: stage('mvp2', 'А5'), disabled: sh.status !== 'Прибыла', title: sh.status === 'Отправлена' ? 'Сначала отметьте прибытие' : '' },
     { label: 'Отменить отправку', act: 'cancelShip', tag: stage('mvp2', 'А10'), disabled: !canCancel, title: canCancel ? '' : 'Недоступно: есть исполненные начисления или отгрузка завершена' },
@@ -3093,19 +3115,19 @@ function viewShipment(id) {
     { label: 'Удалить отгрузку', act: 'deleteShipment', disabled: !isAdmin() || sh.status !== 'Отмена отправки', title: 'Только отменённую, только администратор (3.3.7)' },
   ]);
   let body = '';
-  const nextStep = sh.status === 'Планируется' ? `<div class="note info small"><b>${planShip ? 'Плановая отгрузка: спецификации ещё нет.' : 'Следующий шаг:'}</b> ${planShip ? 'Когда появится — «Добавить спецификацию»: она заменит плановые массы фактическими. Затем, ' : lots.length ? '' : 'добавьте спецификацию, а если её ещё нет — внесите партии по плану. Затем, '}когда сырьё уедет — «Сценарии → Отметить отправку» (план ${fmtD(sh.sentPlan)}${sh.sentPlan < DB.today ? ', <span class="neg">срок прошёл</span>' : ''}). Не поедет — «Отменить отправку».</div>` : sh.status === 'Отправлена' ? `<div class="note info small"><b>Следующий шаг:</b> по прибытии на площадку переработчика — «Сценарии → Отметить прибытие»${sh.arrPlan ? ' (план ' + fmtD(sh.arrPlan) + ')' : ''}.</div>` : sh.status === 'Прибыла' ? `<div class="note info small"><b>Следующий шаг:</b> когда завод примет сырьё в переработку — «Сценарии → Принята в переработку»${sh.acceptPlan ? ' (план ' + fmtD(sh.acceptPlan) + ')' : ''}: зафиксируется договор и создадутся плановые начисления.</div>` : '';
+  const nextStep = sh.status === 'Планируется' ? `<div class="note info small"><b>${planShip ? 'Плановая отгрузка: спецификации ещё нет.' : 'Следующий шаг:'}</b> ${planShip ? 'Когда появится — «Добавить спецификацию»: партии по ней заведутся отдельно, плановые останутся как план. Затем, ' : lots.length ? '' : 'добавьте спецификацию, а если её ещё нет — внесите партии по плану. Затем, '}когда сырьё уедет — «Сценарии → Отметить отправку» (план ${fmtD(sh.sentPlan)}${sh.sentPlan < DB.today ? ', <span class="neg">срок прошёл</span>' : ''}). Не поедет — «Отменить отправку».</div>` : sh.status === 'Отправлена' ? `<div class="note info small"><b>Следующий шаг:</b> по прибытии на площадку переработчика — «Сценарии → Отметить прибытие»${sh.arrPlan ? ' (план ' + fmtD(sh.arrPlan) + ')' : ''}.</div>` : sh.status === 'Прибыла' ? `<div class="note info small"><b>Следующий шаг:</b> когда завод примет сырьё в переработку — «Сценарии → Принята в переработку»${sh.acceptPlan ? ' (план ' + fmtD(sh.acceptPlan) + ')' : ''}: зафиксируется договор и создадутся плановые начисления.</div>` : '';
   if (t.cur === 'main') body = nextStep + `<div class="panel"><div class="pt"><h2>Основные поля</h2></div>${fields([
     { l: planShip ? 'Собственники' : 'Собственники партий', v: shipOwners(sh).length ? shipOwners(sh).map(a => esc(assetName(a)) + (asset(a).external ? ' <span class="badge amber small">внешний</span>' : '')).join(', ') : '<span class="muted">партий ещё нет — собственник задаётся в партии</span>' }, { l: 'Группа собственников', v: esc(group(sh.groupId).name) }, { l: 'Откуда', v: esc(locName(sh.fromLocId)) + (locById(sh.fromLocId).type === 'processor' ? ' <span class="muted small">локация промежуточного переработчика</span>' : ' <span class="muted small">площадка собственника</span>') },
     { l: 'Схема переработки', v: `<span class="badge ${({ direct: 'green', stage1: 'violet', stage2: 'violet' })[shipmentStage(sh).code]}">${esc(shipmentStage(sh).short)}</span> ${esc(shipmentStage(sh).label)}`, span: 3 },
     { l: 'Переработчик', v: esc(procName(sh.procId)) + ` <span class="muted">(${isRefinery(sh.procId) ? 'аффинажный завод' : 'промежуточный переработчик'})</span>` }, { l: 'Вид сырья', v: esc(productType(sh.productId).name) }, { l: 'Тип выходной продукции', v: esc(productType(sh.outputProductId).name) },
     { l: 'Перевозчик', v: esc(carrier(sh.carrierId).name) + (carrier(sh.carrierId).kind === 'regular' ? ' <span class="muted small">обычный перевозчик</span>' : ' <span class="muted small">спецперевозчик</span>') }, { l: 'Ответственный', v: esc(user(sh.managerId || 'U1').name) }, { l: 'Документы', v: (sh.docs || []).length ? sh.docs.map(x => `<span class="att-file" title="вложение (имитация)">${ICON_CLIP}${esc(x)}</span>`).join(' &nbsp; ') : null },
-    { l: 'Спецификация', v: !lots.some(l => l.status !== 'Отмена отправки' && !l.noSpec) ? '<b>ещё нет</b>' : planShip ? '<b>не на все партии</b>' : 'есть' }, { l: 'Срок приёмки', v: `${shipLag(sh)} дн. от прибытия` + (open && !sh.acceptPlan && expectedAccept(sh) ? ` <span class="muted small">· приёмка ожидается ${fmtD(expectedAccept(sh))}</span>` : '') },
+    { l: 'Спецификация', v: shipHasSpec(sh) ? 'есть' : '<b>ещё нет</b>' }, { l: 'Срок приёмки', v: `${shipLag(sh)} дн. от прибытия` + (open && !sh.acceptPlan && expectedAccept(sh) ? ` <span class="muted small">· приёмка ожидается ${fmtD(expectedAccept(sh))}</span>` : '') },
     { l: 'Дата отправки: план / факт', v: sh.status === 'Планируется' ? `${fmtD(sh.sentPlan)} / <span class="muted">факт откроется при отправке</span>` : `${fmtD(sh.sentPlan)} / <b>${fmtD(sh.sentFact)}</b>` }, { l: 'Дата прибытия: план / факт', v: `${fmtD(sh.arrPlan)} / <b>${fmtD(sh.arrFact)}</b>` }, { l: 'Дата приёмки в переработку: план / факт', v: `${fmtD(sh.acceptPlan)} / <b>${fmtD(sh.acceptFact)}</b>` + (sh.arrFact && sh.acceptFact && daysBetween(sh.arrFact, sh.acceptFact) > shipLag(sh) ? ` <span class="warn small">принята через ${daysBetween(sh.arrFact, sh.acceptFact)} дн. после прибытия (срок был ${shipLag(sh)})</span>` : '') },
     { l: 'Завершение переработки: план / факт', v: `${fmtD(sh.endPlan)} / <b>${fmtD(sh.endFact)}</b>` }, { l: 'Договоры переработки (фиксируются при приёмке, по собственнику каждой партии)', v: (() => { const cs = [...new Set(lots.map(l => l.procContractId).filter(Boolean))].map(procContract).filter(Boolean); return cs.length ? cs.map(c => refLink('procContract', c.id, pcNo(c))).join('; ') : '<span class="muted">определяются при приёмке</span>'; })() }, { l: 'Статус', v: badge(sh.status) }, sh.comment ? { l: 'Комментарий', v: esc(sh.comment), span: 3 } : null, sh.cancelReason ? { l: 'Причина отмены', v: esc(sh.cancelReason), span: 3 } : null,
   ])}</div>
   ${chainPanel(sh)}
-  ${specsPanel(sh, lots)}<div class="panel"><div class="pt"><h2>Партии отгрузки</h2><span class="spacer"></span>${lotsHead(sh)}</div>${lots.length ? table({ id: 'shlots', cols: lotCols({ withOrigin: true }), rows: lots, rowHref: r => H.lot(r.id), totals: true, compact: true }) + lotsFoot(sh) : lotsEmpty(sh)}</div>${accs.length ? '' : forecastPanel(fc, sh, true)}`;
-  if (t.cur === 'lots') body = `<div class="panel"><div class="pt"><h2>Партии</h2><span class="spacer"></span>${lotsHead(sh)}</div>${lots.length ? table({ id: 'shlots2', cols: lotCols({ withOrigin: true }), rows: lots, rowHref: r => H.lot(r.id), totals: true }) + lotsFoot(sh) : lotsEmpty(sh)}</div>`;
+  ${specsPanel(sh, lots)}${shipLotsBlocks(sh, 'shlots', true)}${accs.length ? '' : forecastPanel(fc, sh, true)}`;
+  if (t.cur === 'lots') body = shipLotsBlocks(sh, 'shlots2', false);
   if (t.cur === 'accr') body = accs.length ? `<div class="panel"><div class="pt"><h2>Начисления по всем партиям</h2></div>${table({ id: 'shaccr', cols: accrualCols({ withLot: true, withAsset: true, withOrigin: true }), rows: accs, rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER })}</div>` : forecastPanel(fc, sh);
   if (t.cur === 'hist') body = eventsPanel('shipment', id);
   return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + esc(id), title: 'Отгрузка ' + esc(id), titleExtra: shipBadge(sh), subtitle: `${esc(locName(sh.fromLocId))} → ${esc(procName(sh.procId))} · ${esc(productType(sh.productId).name)} · собственники: ${esc(shipOwnerNames(sh))} · ${sh.status === 'Планируется' ? 'план отправки ' + fmtD(sh.sentPlan) : 'отправлена ' + fmtD(sh.sentFact)}`, actions })}
@@ -3148,6 +3170,7 @@ function estimateEditor(initial, noHead) {
 }
 function formEstimate(sh) {   // «Партии по плану»: строки = плановые партии отгрузки
   if (sh.status !== 'Планируется') return toast('План правится, пока отгрузка в статусе «Планируется».', 'warn', 6000);
+  if (shipIsFact(sh)) return toast('План закрыт: в отгрузке уже есть партии по спецификации. Плановые партии сохранены как план.', 'warn', 7000);
   const est = estimateEditor(draftLotsOf(sh).map(l => ({ lotId: l.id, assetId: l.assetId, sourceId: l.sourceId, Au: l.Au_mass_our, Ag: l.Ag_mass_our, lig: l.ligMass })), true);   // заголовок блока не нужен: он в названии формы
   openForm({ title: `Партии по плану · ${sh.id}`, tag: stage('mvp1'), wide: true,
     fields: [{ type: 'html', html: est.html }],
@@ -3229,7 +3252,7 @@ function formAddSpec(sh) {
      Контроль: суммы граммов и лигатуры по строкам = итог спецификации. */
   const assets = ownerAssets().filter(a => canSee(a.groupId));
   const n = specsOf(sh.id).length + 1; const d = defaultLotAsset(sh);
-  const drafts = draftLotsOf(sh);   // v1.9.10: спецификация уточняет партии без спецификации
+  const drafts = [], plans = draftLotsOf(sh);   // v1.9.16: спецификация не правит плановые партии — она заводит свои, поэтому форма пустая, как обычно
   const optA = assets.map(a => `<option value="${a.id}">${esc(a.name + (a.external ? ' — внешний' : ''))}</option>`).join('');
   let seq = 0;
   const rowHtml = lotId => { const i = ++seq; return `<tr class="sp-row${lotId ? ' has-was' : ''}" data-row="${i}"${lotId ? ` data-lot="${esc(lotId)}"` : ''}>
@@ -3248,7 +3271,7 @@ function formAddSpec(sh) {
   const owners = (rows, tot) => rows.filter(r => r.assetId).map(r => ({ lotId: r.lotId, assetId: r.assetId, sourceId: r.sourceId || null, gAu: r.gAu, gAg: r.gAg, lig: r.lig, shareAu: tot.Au ? (r.gAu || 0) / tot.Au * 100 : 0, shareAg: tot.Ag ? (r.gAg || 0) / tot.Ag * 100 : 0 }));
   openForm({
     title: `Добавить спецификацию · ${sh.id}`, tag: stage('mvp1'), wide: true,
-    note: drafts.length ? '<div class="note info small">Строки взяты из плана. Поправьте по спецификации цифры, собственника и происхождение; партии, которых в спецификации нет, уберите из формы.</div>' : '',
+    note: plans.length ? `<div class="note info small">По плану в этой отгрузке партий: ${plans.length} — лигатура ${fmtKg(ligOf(plans))}, Au ${fmtKg(lotSumOur(plans, 'Au'))}, Ag ${fmtKg(lotSumOur(plans, 'Ag'))}. По спецификации заведутся свои партии; плановые останутся как план.</div>` : '',
     fields: [
       { type: 'row', cols: '1fr 1fr', fields: [
         { name: 'specNo', label: '№ спецификации', type: 'text', value: `СП-${sh.id.replace('ОТ-', '')}-${n}`, required: true },
@@ -3329,16 +3352,12 @@ function formAddSpec(sh) {
       const sumAu = r1(sum(own, o => o.gAu)), sumAg = r1(sum(own, o => o.gAg)), sumLig = r1(sum(own, o => o.lig));
       if (Math.abs(sumAu - tot.Au) > 0.06 || Math.abs(sumAg - tot.Ag) > 0.06 || Math.abs(sumLig - (v.ligMass || 0)) > 0.06) throw new Error(`Сумма по строкам не равна итогу спецификации: Au ${fmtNum(sumAu, 1)} из ${fmtNum(tot.Au, 1)} г, Ag ${fmtNum(sumAg, 1)} из ${fmtNum(tot.Ag, 1)} г, лигатура ${fmtNum(sumLig, 1)} из ${fmtNum(v.ligMass || 0, 1)} г.`);
       const specNo = (v.specNo || '').trim();
-      const dr = draftLotsOf(sh), rest = matchPlanRows(own, dr), drop = v.rest === 'drop';   // строка формы помнит свою плановую партию; плановых партий одного собственника может быть несколько
-      const upd = own.filter(o => o.into).length;
+      const wasPlan = draftLotsOf(sh);   // до этой спецификации отгрузка была плановой
       let made;
-      if (own.length === 1) {
-        const o = own[0];
-        made = [addLot(sh, { into: o.into, assetId: o.assetId, specNo, ligMass: v.ligMass, Au_conc: v.Au_conc, Ag_conc: v.Ag_conc, Au_mass: tot.Au, Ag_mass: tot.Ag, specOur: v.spec, sourceId: o.sourceId })]; logEvent('shipment', sh.id, `Добавлена спецификация ${specNo} → партия ${made[0].id}${upd ? ' (уточнена плановая)' : ''}`);
-      } else made = splitSpecLots(sh, { specNo, specOur: v.spec, ligMass: v.ligMass, Au_conc: v.Au_conc, Ag_conc: v.Ag_conc, Au_mass: tot.Au, Ag_mass: tot.Ag, owners: own });
-      if (rest.length && drop) { rest.forEach(removeDraftLot); logEvent('shipment', sh.id, `Отменены плановые партии, которых нет в спецификации ${specNo}: ${rest.map(x => x.id + ' ' + lotWhoText(x.assetId, x.sourceId)).join('; ')}`); }
-      const nNew = made.length - upd;
-      toast(`Спецификация ${specNo}: ` + [upd ? `уточнено партий ${upd}` : '', nNew ? `создано партий ${nNew}` : ''].filter(Boolean).join(', ') + ` (${made.map(l => l.id).join(', ')})` + (rest.length ? (drop ? `; плановых партий отменено: ${rest.length}` : `; плановых партий осталось: ${rest.length}`) : ''), 'ok');
+      if (own.length === 1) { const o = own[0]; made = [addLot(sh, { assetId: o.assetId, specNo, ligMass: v.ligMass, Au_conc: v.Au_conc, Ag_conc: v.Ag_conc, Au_mass: tot.Au, Ag_mass: tot.Ag, specOur: v.spec, sourceId: o.sourceId })]; logEvent('shipment', sh.id, `Добавлена спецификация ${specNo} → партия ${made[0].id}`); }
+      else made = splitSpecLots(sh, { specNo, specOur: v.spec, ligMass: v.ligMass, Au_conc: v.Au_conc, Ag_conc: v.Ag_conc, Au_mass: tot.Au, Ag_mass: tot.Ag, owners: own.map(o => ({ ...o, into: null })) });
+      if (wasPlan.length) logEvent('shipment', sh.id, `Отгрузка стала фактической: появилась спецификация ${specNo}. Плановые партии (${wasPlan.map(l => l.id).join(', ')}) сохранены как план и в расчёты больше не идут`);
+      toast(`Спецификация ${specNo}: создано партий ${made.length} (${made.map(l => l.id).join(', ')})` + (wasPlan.length ? '. Отгрузка стала фактической, плановые партии сохранены как план' : ''), 'ok');
     },
     submitLabel: 'Создать',
   });
@@ -3348,7 +3367,7 @@ function formDispatch(sh) {
     title: `Отметить отправку отгрузки ${sh.id}`, tag: stage('mvp1'),
     note: `<div class="note info">Плановая отгрузка уходит фактически: дата открывается для редактирования (можно раньше или позже плана), статус — «Отправлена», плановое прибытие пересчитывается от факта. Если партия не поедет — «Отменить отправку».</div>`,
     fields: [{ name: 'date', label: 'Фактическая дата отправки', type: 'date', value: minDate(DB.today, sh.sentPlan || DB.today), required: true, max: DB.today }],
-    live: v => { const arr = planArrival(sh, v.date); const cs = lotsOf(sh.id).map(l => [l, findProcContract(l.assetId, sh.procId, sh.productId, v.date)]); return `<div class="lr"><span>План был</span><b>${fmtD(sh.sentPlan)}${v.date !== sh.sentPlan ? ` → отклонение ${daysBetween(sh.sentPlan, v.date)} дн.` : ''}</b></div><div class="lr"><span>Плановое прибытие</span><b>${arr ? fmtD(arr) : '<span class="muted">срок доставки не найден</span>'}</b></div><div class="lr"><span>Договоры переработки по партиям</span><b>${cs.length ? cs.map(([l, c]) => `${esc(l.id)}: ${c ? esc(pcNo(c)) : '<span class="warn">не найден</span>'}`).join('<br>') : '<span class="muted">партий нет</span>'}</b></div>`; },
+    live: v => { const arr = planArrival(sh, v.date); const cs = activeLotsOf(sh).map(l => [l, findProcContract(l.assetId, sh.procId, sh.productId, v.date)]); return `<div class="lr"><span>План был</span><b>${fmtD(sh.sentPlan)}${v.date !== sh.sentPlan ? ` → отклонение ${daysBetween(sh.sentPlan, v.date)} дн.` : ''}</b></div><div class="lr"><span>Плановое прибытие</span><b>${arr ? fmtD(arr) : '<span class="muted">срок доставки не найден</span>'}</b></div><div class="lr"><span>Договоры переработки по партиям</span><b>${cs.length ? cs.map(([l, c]) => `${esc(l.id)}: ${c ? esc(pcNo(c)) : '<span class="warn">не найден</span>'}`).join('<br>') : '<span class="muted">партий нет</span>'}</b></div>`; },
     submit: v => { dispatchShipment(sh, v.date); toast('Отправка отмечена. Следующий шаг — «Отметить прибытие»', 'ok'); },
     submitLabel: 'Отправлена',
   });
@@ -3364,7 +3383,7 @@ function formArrive(sh) {
   });
 }
 function formAccept(sh) {
-  const lots = lotsOf(sh.id);
+  const lots = lotsOf(sh.id).filter(l => !l.noSpec && l.status !== 'Отмена отправки');
   openForm({
     title: `Приёмка в переработку: отгрузка ${sh.id}`, tag: stage('mvp2', 'А5'),
     note: `<div class="note info">Приёмка заводом — начало переработки. Система фиксирует договор, действующий на дату приёмки, определяет условие каждой партии и создаёт начисления с плановыми датами (срок правила — рабочие или календарные дни от даты приёмки; предварительное — доля от массы по нашей химии) и массами по нашей химии.</div>`,
@@ -3401,7 +3420,8 @@ function formAccept(sh) {
 function viewLots() {
   return listPage({
     id: 'lots', title: 'Партии', titleExtra: stage('mvp1'), subtitle: 'Учётные партии внутри отгрузок: четыре разреза химии, плановый и итоговый выход.',
-    rows: vis.lots(), search: r => [r.id, assetName(r.assetId), procName(shipment(r.shipmentId).procId)].join(' '),
+    rows: vis.lots().filter(l => !planSuperseded(l)),   // v1.9.16: плановые партии отгрузки, по которой уже есть спецификация, в общем списке не показываются — они в карточке отгрузки, в блоке «План и факт»
+    search: r => [r.id, assetName(r.assetId), procName(shipment(r.shipmentId).procId)].join(' '),
     filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'spec', label: 'Спецификация', options: [{ value: 'fact', label: 'есть' }, { value: 'plan', label: 'ещё нет (по плану)' }], get: r => r.noSpec ? 'plan' : 'fact' }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => r.assetId }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => shipment(r.shipmentId).procId }],
     quick: [{ key: 'arb', label: 'Требуется арбитраж', test: r => r.arbitrationRequired && !r.finalConfirmed }, { key: 'noconf', label: 'Без итоговых показателей', test: r => r.status === 'Прибыла' && !r.finalConfirmed }],
     cols: lotCols({ withShipment: true }), rowHref: r => H.lot(r.id), totals: true, defaultSort: { key: 'id', dir: 'desc' },
@@ -3443,12 +3463,12 @@ function viewLot(id) {
     { label: 'Сменить статус вручную', act: 'statusLot', tag: stage('mvp1'), disabled: !isAdmin() },
   ]);
   const shipBlock = `<div class="panel"><div class="pt"><h2>Отгрузка</h2>${stage('mvp2', 'встроенный блок')}<span class="muted small">поля родителя без дублирования</span></div>${fields([
-    { l: 'Отгрузка', v: refLink('shipment', sh.id) }, { l: 'Собственник партии', v: esc(assetName(l.assetId)) + (asset(l.assetId).external ? ' <span class="badge amber small">внешний собственник</span>' : '') }, { l: 'Спецификация', v: `<b>${l.noSpec ? 'ещё нет' : esc(l.specNo || '—')}</b>${(l.shareAu != null && l.shareAu !== 100) || (l.shareAg != null && l.shareAg !== 100) ? ` <span class="muted">· доля собственника Au ${r2(l.shareAu)} % · Ag ${r2(l.shareAg)} %</span>` : ''}${specsOf(sh.id).some(sp => sp.specNo === l.specNo && sp.lots.length > 1) ? ` <span class="muted small">(общая на ${specsOf(sh.id).find(sp => sp.specNo === l.specNo).lots.length} партии)</span>` : ''}` }, { l: 'Договор переработки', v: l.procContractId ? refLink('procContract', l.procContractId, pcNo(procContract(l.procContractId))) : '<span class="muted">фиксируется при приёмке</span>' }, { l: 'Переработчик', v: esc(procName(sh.procId)) }, { l: 'Откуда', v: esc(locName(sh.fromLocId)) },
+    { l: 'Отгрузка', v: refLink('shipment', sh.id) }, { l: 'Собственник партии', v: esc(assetName(l.assetId)) + (asset(l.assetId).external ? ' <span class="badge amber small">внешний собственник</span>' : '') }, { l: 'Спецификация', v: `<b>${l.noSpec ? 'нет (плановая партия)' : esc(l.specNo || '—')}</b>${(l.shareAu != null && l.shareAu !== 100) || (l.shareAg != null && l.shareAg !== 100) ? ` <span class="muted">· доля собственника Au ${r2(l.shareAu)} % · Ag ${r2(l.shareAg)} %</span>` : ''}${specsOf(sh.id).some(sp => sp.specNo === l.specNo && sp.lots.length > 1) ? ` <span class="muted small">(общая на ${specsOf(sh.id).find(sp => sp.specNo === l.specNo).lots.length} партии)</span>` : ''}` }, { l: 'Договор переработки', v: l.procContractId ? refLink('procContract', l.procContractId, pcNo(procContract(l.procContractId))) : '<span class="muted">фиксируется при приёмке</span>' }, { l: 'Переработчик', v: esc(procName(sh.procId)) }, { l: 'Откуда', v: esc(locName(sh.fromLocId)) },
     { l: 'Вид сырья / тип выходной продукции', v: `${esc(productType(sh.productId).name)} → ${esc(productType(l.outputProductId).name)}` }, { l: 'Отправка / прибытие', v: `${fmtD(sh.sentFact)} / ${fmtD(sh.arrFact)}` },
     { l: 'Происхождение металла', v: `${originCell(l.assetId, l.sourceId)} <span class="muted small">→ счёт «${VAT_NAME(isVat(l.assetId, l.sourceId))}»</span>` },
   ], 'c3')}</div>`;
   let body = '';
-  if (t.cur === 'main') body = shipBlock + (l.noSpec ? (l.status === 'Отмена отправки' ? '<div class="note info small">Партия была в плане отгрузок, но не поехала. Плановые массы сохранены для сравнения с фактом.</div>' : '<div class="note info small">Партия по плану отгрузок: спецификации ещё нет. Когда она появится, «Добавить спецификацию» в отгрузке заменит плановые массы фактическими.</div>') : '') + planFactPanel(l) + `<div class="panel"><div class="pt"><h2>Договор и выход</h2></div>${fields([
+  if (t.cur === 'main') body = shipBlock + (l.noSpec ? `<div class="note info small">${l.status === 'Отмена отправки' ? 'Плановая партия: была в плане отгрузок, но не поехала. Сохранена для сравнения плана с фактом.' : planSuperseded(l) ? 'Плановая партия: в отгрузке уже есть партии по спецификации. Сохранена как план, в расчёты не идёт. Сравнение плана с фактом — в карточке отгрузки.' : 'Плановая партия: спецификации ещё нет. Когда она появится, в отгрузку добавят партии по спецификации — отдельными записями, а эта останется как план.'}</div>` : '') + planFactPanel(l) + `<div class="panel"><div class="pt"><h2>Договор и выход</h2></div>${fields([
     { l: 'Договор переработки', v: pc ? refLink('procContract', pc.id, pcNo(pc)) + ' <span class="muted small">зафиксирован при приёмке</span>' : '<span class="muted">фиксируется при приёмке</span>' },
     { l: 'Плановый выход Au / Ag', v: `${fmtKg(l.Au_yield_plan)} / ${fmtKg(l.Ag_yield_plan)}` }, { l: 'Итоговый выход Au / Ag', v: l.finalConfirmed ? `<b>${fmtKg(l.Au_yield_final)} / ${fmtKg(l.Ag_yield_final)}</b>` : null },
     { l: 'Требуется арбитраж', v: l.arbitrationRequired ? '<span class="badge amber">да</span>' : yesNo(false) }, { l: 'Итоговые показатели подтверждены', v: l.finalConfirmed ? `<span class="chk">✓ ${esc(user(l.confirmedBy).name)}, ${fmtD(l.confirmedAt)}, источник: ${sourceName(l.finalSource)}</span>` : yesNo(false) },
@@ -3466,7 +3486,7 @@ function viewLot(id) {
   if (t.cur === 'accr') body = `<div class="panel">${table({ id: 'lotaccr2', cols: accrualCols(), rows: accs, rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER })}</div>`;
   if (t.cur === 'tx') body = `<div class="panel"><div class="pt"><h2>Транзакции по счетам по партии</h2><span class="muted small">списания при отправке на следующий этап переработки (А4)</span></div>${txTable(txs)}</div>`;
   if (t.cur === 'hist') body = eventsPanel('lot', id);
-  return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + refLink('shipment', sh.id) + ' / ' + esc(id), title: 'Партия ' + esc(id), titleExtra: badge(l.status) + (l.noSpec ? ' <span class="badge amber">по плану</span>' : '') + (l.arbitrationRequired && !l.finalConfirmed ? ' <span class="badge amber">требуется арбитраж</span>' : ''), subtitle: `${esc(assetName(l.assetId))} → ${esc(procName(sh.procId))} · ` + (l.noSpec ? `по плану: Au ${fmtKg(l.Au_mass_our)} / Ag ${fmtKg(l.Ag_mass_our)}` : `лигатурная масса ${fmtKg(l.ligMass)} · Au ${fmtPct(l.Au_conc_our)} / Ag ${fmtPct(l.Ag_conc_our)} (наша)`), actions })}
+  return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + refLink('shipment', sh.id) + ' / ' + esc(id), title: 'Партия ' + esc(id), titleExtra: lotBadge(l) + (l.arbitrationRequired && !l.finalConfirmed ? ' <span class="badge amber">требуется арбитраж</span>' : ''), subtitle: `${esc(assetName(l.assetId))} → ${esc(procName(sh.procId))} · ` + (l.noSpec ? `по плану: Au ${fmtKg(l.Au_mass_our)} / Ag ${fmtKg(l.Ag_mass_our)}` : `лигатурная масса ${fmtKg(l.ligMass)} · Au ${fmtPct(l.Au_conc_our)} / Ag ${fmtPct(l.Ag_conc_our)} (наша)`), actions })}
   ${(() => { if (l.status !== 'В переработке') return ''; const fin = DB.accruals.filter(a => a.lotId === l.id && a.type === 'final' && a.status !== 'Отменено'); const finDone = fin.length && fin.every(a => a.status === 'Исполнено'); if (l.finalConfirmed) return finDone ? '' : `<div class="note ok small"><b>Итоговые показатели подтверждены.</b> Осталось: финальные начисления исполнит планировщик в плановую дату — ${fin.filter(a => a.status !== 'Исполнено').map(a => a.metal + ' ' + fmtD(a.planDate)).join(', ')}. После этого партия перейдёт в «Завершена переработка».</div>`; if (cutFilled(l, 'proc') || cutFilled(l, 'arb')) return l.arbitrationRequired && !cutFilled(l, 'arb') ? `<div class="note warn small"><b>Следующий шаг:</b> расхождение с заводом выше порога — внесите показатели арбитража («Сценарии → Внести показатели арбитража»), затем подтвердите итоговые показатели.</div>` : `<div class="note info small"><b>Следующий шаг:</b> показатели переработчика внесены — «Сценарии → Подтвердить итоговые показатели». Система посчитает итоговый выход и пересчитает финальные начисления.</div>`; return `<div class="note info small"><b>Следующий шаг:</b> когда завод пришлёт акт приёмки — «Сценарии → Внести показатели переработчика» (его химия по металлам). Пока их нет, подтвердить итог нельзя; предварительные начисления идут по нашей химии независимо от этого.</div>`; })()}${t.html}${body}`;
 }
 function formChem(l, cut) {
@@ -3693,27 +3713,42 @@ function chainPanel(sh) {
 /* v1.9.13: кнопки блока «Партии» зависят от состояния отгрузки.
    Партий нет — выбор в самом блоке (спецификация или примерно); есть примерные — главная кнопка «Добавить спецификацию» и рядом правка примерных масс; всё по спецификации — только спецификация. */
 /* v1.9.14: отменённая плановая партия в действующей отгрузке остаётся в списке, но в суммы и счётчики не идёт (у отменённой отгрузки считаются все её партии, как раньше) */
-function countLots(sh) { const ls = DB.lots.filter(l => l.shipmentId === sh.id); return sh.status === 'Отмена отправки' ? ls : ls.filter(l => l.status !== 'Отмена отправки'); }
-function lotCounts(l) { if (l.status !== 'Отмена отправки') return true; const sh = shipment(l.shipmentId); return !sh || sh.status === 'Отмена отправки'; }
+function countLots(sh) { if (sh.status !== 'Отмена отправки') return activeLotsOf(sh); const ls = DB.lots.filter(l => l.shipmentId === sh.id); return ls.some(l => !l.noSpec) ? ls.filter(l => !l.noSpec) : ls; }
+function lotCounts(l) { if (planSuperseded(l)) return false; if (l.status !== 'Отмена отправки') return true; const sh = shipment(l.shipmentId); return !sh || sh.status === 'Отмена отправки'; }
+function lotBadge(l) {   // статус партии; у плановой — её собственное состояние
+  if (!l.noSpec || l.status === 'Отмена отправки') return badge(l.status);
+  return `<span class="badge plan" title="${planSuperseded(l) ? 'Плановая партия: в отгрузке уже есть партии по спецификации, сохранена как план' : 'Плановая партия: спецификации ещё нет'}">По плану</span>`;
+}
 function lotsHead(sh) {
-  const canAdd = ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status), planned = sh.status === 'Планируется';
+  const canAdd = ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status), planned = sh.status === 'Планируется' && !shipIsFact(sh);
   if (planned && !lotsOf(sh.id).length) return '';   // партий нет совсем — выбор в самом блоке
-  const planBtn = !planned ? '' : draftLotsOf(sh).length ? '<button class="btn sm" data-act="editEstimate">Изменить план</button> ' : !activeLotsOf(sh).length ? '<button class="btn sm" data-act="editEstimate">Внести по плану</button> ' : '';
+  const planBtn = !planned ? '' : draftLotsOf(sh).length ? '<button class="btn sm" data-act="editEstimate">Изменить план</button> ' : '<button class="btn sm" data-act="editEstimate">Внести по плану</button> ';
   return planBtn + (canAdd ? '<button class="btn primary sm" data-act="addSpec">+ Добавить спецификацию</button>' : '');
 }
-function lotsFoot(sh) { return sh.status === 'Планируется' && draftLotsOf(sh).length ? '<div class="muted small" style="margin-top:8px">Спецификация заменит плановые массы фактическими. Без неё отгрузку нельзя отправить.</div>' : ''; }
+function lotsFoot(sh) { return sh.status === 'Планируется' && draftLotsOf(sh).length ? '<div class="muted small" style="margin-top:8px">Когда придёт спецификация, добавьте её: партии по спецификации заведутся отдельно, плановые останутся как план. Без спецификации отгрузку нельзя отправить.</div>' : ''; }
+/* v1.9.16: блоки партий в карточке. Плановая отгрузка — её плановые партии. Фактическая — партии по спецификации и, если был план, блок «План и факт» */
+function shipLotsBlocks(sh, tid, compact) {
+  const all = lotsOf(sh.id), fact = shipIsFact(sh), spec = all.filter(l => !l.noSpec), plan = all.filter(l => l.noSpec), rows = fact ? spec : plan;
+  return `<div class="panel"><div class="pt"><h2>${fact ? 'Партии' : plan.length ? 'Плановые партии' : 'Партии'}</h2><span class="spacer"></span>${lotsHead(sh)}</div>${rows.length ? table({ id: tid, cols: lotCols({ withOrigin: true }), rows, rowHref: r => H.lot(r.id), totals: true, compact }) + lotsFoot(sh) : lotsEmpty(sh)}</div>` + (fact && plan.length ? planFactBlock(sh, tid + 'p', plan, spec) : '');
+}
+function planFactBlock(sh, tid, plan, spec) {   // что было по плану и что вышло по спецификациям — по отгрузке в целом
+  const live = l => l.status !== 'Отмена отправки' || sh.status === 'Отмена отправки';
+  const tot = ls => ({ n: ls.length, lig: ligOf(ls), Au: lotSumOur(ls, 'Au'), Ag: lotSumOur(ls, 'Ag') }), p = tot(plan.filter(live)), f = tot(spec.filter(live));
+  const dev = (a, b) => b > 0 && a != null ? `${a - b >= 0 ? '+' : '−'}${fmtKg(Math.abs(r1(a - b)))} <span class="muted small">${a - b >= 0 ? '+' : '−'}${fmtPct(r2(Math.abs(a - b) / b * 100))}</span>` : '<span class="muted">—</span>';
+  const row = (name, t) => `<tr><td>${name}</td><td class="num">${t.n}</td><td class="num">${fmtKg(t.lig)}</td><td class="num">${fmtKg(t.Au)}</td><td class="num">${fmtKg(t.Ag)}</td></tr>`;
+  const dn = f.n - p.n;
+  return `<div class="panel"><div class="pt"><h2>План и факт</h2><span class="muted small">плановые партии сохранены как план; в расчёты идут партии по спецификации</span></div>
+    <table class="tbl compact"><thead><tr><th></th><th class="num">Партий</th><th class="num">Лигатура</th><th class="num">Au</th><th class="num">Ag</th></tr></thead><tbody>${row('По плану', p)}${row('По спецификациям', f)}<tr><td><b>Отклонение</b></td><td class="num">${dn > 0 ? '+' : dn < 0 ? '−' : ''}${Math.abs(dn)}</td><td class="num">${dev(f.lig, p.lig)}</td><td class="num">${dev(f.Au, p.Au)}</td><td class="num">${dev(f.Ag, p.Ag)}</td></tr></tbody></table>
+    <div class="muted small" style="margin:10px 0 4px">Плановые партии</div>${table({ id: tid, compact: true, rows: plan, rowHref: r => H.lot(r.id), cols: [
+      { key: 'id', label: 'Партия', render: r => `<b>${esc(r.id)}</b>` + (r.status === 'Отмена отправки' && sh.status !== 'Отмена отправки' ? ' <span class="muted small">убрана из плана</span>' : ''), cls: 'nowrap' },
+      { key: 'asset', label: 'Собственник', val: r => assetName(r.assetId) }, { key: 'origin', label: 'Происхождение', render: r => originCell(r.assetId, r.sourceId) },
+      { key: 'lig', label: 'Лиг. масса', num: true, sortVal: r => r.ligMass, render: r => fmtKg(r.ligMass) }, { key: 'au', label: 'Au', num: true, sortVal: r => r.Au_mass_our, render: r => fmtKg(r.Au_mass_our) }, { key: 'ag', label: 'Ag', num: true, sortVal: r => r.Ag_mass_our, render: r => fmtKg(r.Ag_mass_our) }] })}</div>`;
+}
 /* v1.9.14: «как было по плану» рядом с фактом — прямо в карточке партии. Полноценный отчёт план-факт — позже, данные для него копятся в журнале плана */
-function planFactPanel(l) {
-  const log = l.planLog || [], p = lotPlan(l); if (!p) return '';
+function planFactPanel(l) {   // у плановой партии: как менялся план (сравнение с фактом — в карточке отгрузки)
+  const log = l.planLog || []; if (!l.noSpec || log.length < 2) return '';
   const who = x => esc(lotWhoText(x.assetId, x.sourceId));
-  const dev = (f, pl) => pl > 0 && f != null ? `${f - pl >= 0 ? '+' : '−'}${fmtKg(Math.abs(r1(f - pl)))} <span class="muted small">${f - pl >= 0 ? '+' : '−'}${fmtPct(r2(Math.abs(f - pl) / pl * 100))}</span>` : '<span class="muted">—</span>';
-  const cmp = l.noSpec ? '' : `<table class="tbl compact"><thead><tr><th></th><th class="num">Лигатура</th><th class="num">Au</th><th class="num">Ag</th><th>Собственник, происхождение</th></tr></thead><tbody>
-    <tr><td>По плану <span class="muted small">на ${fmtD(p.at)}</span></td><td class="num">${fmtKg(p.lig)}</td><td class="num">${fmtKg(p.Au)}</td><td class="num">${fmtKg(p.Ag)}</td><td>${who(p)}</td></tr>
-    <tr><td>По спецификации ${esc(l.specNo || '')}</td><td class="num">${fmtKg(l.ligMass)}</td><td class="num">${fmtKg(l.Au_mass_our)}</td><td class="num">${fmtKg(l.Ag_mass_our)}</td><td>${who(l)}</td></tr>
-    <tr><td><b>Отклонение</b></td><td class="num">${dev(l.ligMass, p.lig)}</td><td class="num">${dev(l.Au_mass_our, p.Au)}</td><td class="num">${dev(l.Ag_mass_our, p.Ag)}</td><td></td></tr></tbody></table>`;
-  const hist = log.length > 1 ? `${cmp ? '<div class="muted small" style="margin:10px 0 4px">Как менялся план</div>' : ''}<table class="tbl compact"><thead><tr><th>Дата</th><th class="num">Лигатура</th><th class="num">Au</th><th class="num">Ag</th><th>Собственник, происхождение</th></tr></thead><tbody>${log.map(x => x.cancelled ? `<tr><td>${fmtD(x.at)}</td><td colspan="4" class="muted">убрана из плана: не поедет</td></tr>` : `<tr><td>${fmtD(x.at)}</td><td class="num">${fmtKg(x.lig)}</td><td class="num">${fmtKg(x.Au)}</td><td class="num">${fmtKg(x.Ag)}</td><td>${who(x)}</td></tr>`).join('')}</tbody></table>` : '';
-  if (!cmp && !hist) return '';
-  return `<div class="panel"><div class="pt"><h2>${l.noSpec ? 'Как менялся план' : 'План и факт'}</h2></div>${cmp}${l.noSpec ? hist.replace('<div class="muted small" style="margin:10px 0 4px">Как менялся план</div>', '') : hist}</div>`;
+  return `<div class="panel"><div class="pt"><h2>Как менялся план</h2></div><table class="tbl compact"><thead><tr><th>Дата</th><th class="num">Лигатура</th><th class="num">Au</th><th class="num">Ag</th><th>Собственник, происхождение</th></tr></thead><tbody>${log.map(x => x.cancelled ? `<tr><td>${fmtD(x.at)}</td><td colspan="4" class="muted">убрана из плана: не поедет</td></tr>` : `<tr><td>${fmtD(x.at)}</td><td class="num">${fmtKg(x.lig)}</td><td class="num">${fmtKg(x.Au)}</td><td class="num">${fmtKg(x.Ag)}</td><td>${who(x)}</td></tr>`).join('')}</tbody></table></div>`;
 }
 function lotsEmpty(sh) {
   if (sh.status === 'Отправлена') return `<div class="empty-state"><div><b>Партий пока нет.</b> Добавьте спецификацию кнопкой справа вверху блока — партии создадутся по её строкам. Без партий отгрузку нельзя принять в переработку: по партиям считается плановый выход и идут начисления.</div><div class="muted small">Партия — единица сырья с отдельным НП и своей химией: лигатурная масса, концентрация и масса каждого металла по нашей химии, файл спецификации. Обычно в отгрузке 1–3 партии.</div></div>`;
@@ -4272,7 +4307,7 @@ function viewLicense(id) {
 function viewPlan() {
   const rows = vis.plan();
   const months = {}; rows.filter(r => r.status === 'Актуальна').forEach(r => { const k = r.planDate.slice(0, 7); months[k] = months[k] || { lig: 0, Au: 0, Ag: 0 }; months[k].lig += r.ligMass; months[k].Au += r.Au_mass; months[k].Ag += r.Ag_mass; });
-  const factM = {}; vis.shipments().filter(s => s.status !== 'Отмена отправки').forEach(s => { const k = s.sentFact.slice(0, 7); factM[k] = factM[k] || { lig: 0, Au: 0, Ag: 0 }; lotsOf(s.id).forEach(l => { factM[k].lig += l.ligMass; factM[k].Au += l.Au_mass_our; factM[k].Ag += l.Ag_mass_our; }); });
+  const factM = {}; vis.shipments().filter(s => s.status !== 'Отмена отправки').forEach(s => { const k = s.sentFact.slice(0, 7); factM[k] = factM[k] || { lig: 0, Au: 0, Ag: 0 }; lotsOf(s.id).filter(l => !l.noSpec && l.status !== 'Отмена отправки').forEach(l => { factM[k].lig += l.ligMass; factM[k].Au += l.Au_mass_our; factM[k].Ag += l.Ag_mass_our; }); });
   const keys = [...new Set([...Object.keys(months), ...Object.keys(factM)])].sort();
   return listPage({
     id: 'plan', title: 'Плановые отгрузки', titleExtra: stage('after'), subtitle: 'Строки годового плана собственников, загружаемые файлом. Не связываются с фактическими отгрузками один к одному; план и факт сравниваются по месячным объёмам.',
@@ -5055,7 +5090,7 @@ const ARCH_TABLES = [
   { key: 'procContracts', name: 'Договоры переработки', sec: 'proc', stage: 'mvp1', desc: 'Собственник × переработчик × виды сырья × период (ТЗ «Договоры» v1.3.4). Содержит правила начисления. Договор для партии ищется по дате приёмки среди действующих и архивных; новые условия — новая запись копированием.', fields: [{ k: 'id', l: 'Номер договора (системный ДПР-NNNN)', t: 'id', key: true }, { k: 'no', l: 'Номер по печатной версии', t: 'str', key: true }, { k: 'ds', l: 'Доп. соглашение', t: 'str' }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Проект · Действующий · Архивный · Отменённый', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productIds', l: 'Виды сырья', t: 'list', ref: 'productTypes', key: true }, { k: 'signed', l: 'Дата заключения', t: 'date' }, { k: 'dateFrom', l: 'Действует с', t: 'date', key: true }, { k: 'dateTo', l: 'Действует по', t: 'date', key: true }, { k: 'file', l: 'Файл договора', t: 'file' }, { k: 'prevId', l: 'Прежний договор (источник копии)', t: 'str' }, { k: 'extrAu', l: 'Извлечение Au, % (необязательно; только для плановых партий)', t: 'pct' }, { k: 'extrAg', l: 'Извлечение Ag, % (необязательно; только для плановых партий)', t: 'pct' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }, { k: 'comment', l: 'Комментарий', t: 'text' }] },
   { key: 'rules', name: 'Правила начислений', sec: 'proc', stage: 'mvp1', desc: 'График начисления металла на счёт: доля от массы по нашей химии и срок (рабочие или календарные дни) после приёмки в переработку. К партии применяются правила с её типом выходной продукции и видом сырья (пусто — для всех видов сырья договора); в каждом таком наборе ровно одно финальное правило на металл.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'contractId', l: 'Договор переработки', t: 'ref', ref: 'procContracts', key: true }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'prelim · final', key: true }, { k: 'seq', l: 'Порядковый номер', t: 'num' }, { k: 'days', l: 'Срок, дней', t: 'num', key: true }, { k: 'dayUnit', l: 'Дни', t: 'enum', vals: 'work (рабочие) · cal (календарные)', key: true }, { k: 'outputProductId', l: 'Тип выходной продукции (обязателен, по умолчанию АДМ)', t: 'ref', ref: 'productTypes', key: true }, { k: 'productIds', l: 'Вид сырья (пусто — все виды сырья договора)', t: 'list', ref: 'productTypes' }, { k: 'share', l: 'Доля от массы по нашей химии, %', t: 'pct', key: true }] },
   { key: 'shipments', name: 'Отгрузки МПФ', sec: 'proc', stage: 'mvp1', desc: 'Физическая отправка сырья (или с промежуточного передела) переработчику. Собственника у отгрузки нет — он задаётся в каждой партии; в одной отгрузке могут быть партии разных собственников и несколько спецификаций.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Отправлена · Прибыла · В переработке · Завершена переработка · Отмена отправки', key: true }, { k: 'groupId', l: 'Группа собственников (от отправителя)', t: 'ref', ref: 'groups' }, { k: 'fromLocId', l: 'Откуда', t: 'ref', ref: 'locations', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productId', l: 'Вид сырья', t: 'ref', ref: 'productTypes', key: true }, { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'sentPlan', l: 'Отправка план', t: 'date' }, { k: 'sentFact', l: 'Отправка факт', t: 'date', key: true }, { k: 'arrPlan', l: 'Прибытие план', t: 'date' }, { k: 'arrFact', l: 'Прибытие факт', t: 'date' }, { k: 'acceptLagDays', l: 'Срок приёмки, дней от прибытия (для плана)', t: 'num', key: true }, { k: 'planLog', l: 'Журнал плана отгрузки: дата · плановая отправка · откуда · переработчик · вид сырья', t: 'list' }, { k: 'acceptPlan', l: 'Приёмка в переработку план', t: 'date' }, { k: 'acceptFact', l: 'Приёмка факт', t: 'date', key: true }, { k: 'endPlan', l: 'Завершение переработки план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'docs', l: 'Документы', t: 'list' }, { k: 'managerId', l: 'Ответственный', t: 'ref', ref: 'users' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
-  { key: 'lots', name: 'Партии', sec: 'proc', stage: 'mvp1', desc: 'Единица учёта внутри отгрузки: спецификация × собственник. Пока спецификации нет — партия «по плану»: массы из плана отгрузок, без проводок; спецификация заменяет их фактическими в той же записи, журнал плана остаётся. Своя химия (наша, переработчика, арбитраж, итог), плановый и итоговый выход, свой договор переработки. Спецификация на нескольких собственников = несколько партий с одинаковыми реквизитами и долями в %.', fields: [{ k: 'id', l: 'Номер (отгрузка/№)', t: 'id', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments', key: true }, { k: 'assetId', l: 'Собственник партии', t: 'ref', ref: 'assets', key: true }, { k: 'specNo', l: '№ спецификации (документ ГОКа)', t: 'str', key: true }, { k: 'shareAu', l: 'Доля собственника в спецификации Au, %', t: 'num' }, { k: 'shareAg', l: 'Доля собственника в спецификации Ag, %', t: 'num' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'как у отгрузки', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num', key: true }, { k: 'procContractId', l: 'Договор переработки (по собственнику партии, фиксируется при приёмке)', t: 'ref', ref: 'procContracts', key: true }, { k: 'noSpec', l: 'По плану (спецификации ещё нет): массы из плана отгрузок, спецификация заменяет их фактическими. Статус такой партии — только «Планируется» или «Отмена отправки»', t: 'enum', vals: 'да · нет', key: true }, { k: 'planLog', l: 'Журнал плана: дата · собственник · происхождение · лигатура · Au · Ag. Одна запись на день; остаётся после спецификации', t: 'list' }, { k: 'extrPlan', l: 'Плановое извлечение (с v1.9.8 всегда 100 %: к выходу — масса по нашей химии)', t: 'calc' }, { k: 'finalConfirmed', l: 'Итог подтверждён', t: 'bool', key: true }, { k: 'finalSource', l: 'Источник итога', t: 'enum', vals: 'our · proc · arb' }, { k: 'arbitrationRequired', l: 'Требуется арбитраж', t: 'bool' }, { k: 'endPlan', l: 'Завершение план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'specOur', l: 'Наша спецификация', t: 'file' }, { k: 'specProc', l: 'Спецификация приёмки', t: 'file' }, { k: 'specArb', l: 'Заключение арбитража', t: 'file' }, { k: 'docs', l: 'Документы по партии', t: 'list' }, { k: 'confirmedBy', l: 'Кто подтвердил итог', t: 'ref', ref: 'users' }, { k: 'confirmedAt', l: 'Когда подтверждён', t: 'date' }, ...LOT_METAL_FIELDS(), { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
+  { key: 'lots', name: 'Партии', sec: 'proc', stage: 'mvp1', desc: 'Единица учёта внутри отгрузки: спецификация × собственник. Два вида, это разные записи: плановая партия (спецификации ещё нет: массы из плана отгрузок, без проводок) и партия по спецификации. Спецификация заводит свои партии; плановые остаются как план для сравнения с фактом и в расчёты больше не идут. Своя химия (наша, переработчика, арбитраж, итог), плановый и итоговый выход, свой договор переработки. Спецификация на нескольких собственников = несколько партий с одинаковыми реквизитами и долями в %.', fields: [{ k: 'id', l: 'Номер (отгрузка/№)', t: 'id', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments', key: true }, { k: 'assetId', l: 'Собственник партии', t: 'ref', ref: 'assets', key: true }, { k: 'specNo', l: '№ спецификации (документ ГОКа)', t: 'str', key: true }, { k: 'shareAu', l: 'Доля собственника в спецификации Au, %', t: 'num' }, { k: 'shareAg', l: 'Доля собственника в спецификации Ag, %', t: 'num' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'как у отгрузки', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num', key: true }, { k: 'procContractId', l: 'Договор переработки (по собственнику партии, фиксируется при приёмке)', t: 'ref', ref: 'procContracts', key: true }, { k: 'noSpec', l: 'Плановая партия: массы из плана отгрузок. Отдельная запись, спецификацией не перезаписывается. Статус такой партии — только «Планируется» или «Отмена отправки»', t: 'enum', vals: 'да · нет', key: true }, { k: 'planLog', l: 'Журнал плана: дата · собственник · происхождение · лигатура · Au · Ag. Одна запись на день; остаётся после спецификации', t: 'list' }, { k: 'extrPlan', l: 'Плановое извлечение (с v1.9.8 всегда 100 %: к выходу — масса по нашей химии)', t: 'calc' }, { k: 'finalConfirmed', l: 'Итог подтверждён', t: 'bool', key: true }, { k: 'finalSource', l: 'Источник итога', t: 'enum', vals: 'our · proc · arb' }, { k: 'arbitrationRequired', l: 'Требуется арбитраж', t: 'bool' }, { k: 'endPlan', l: 'Завершение план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'specOur', l: 'Наша спецификация', t: 'file' }, { k: 'specProc', l: 'Спецификация приёмки', t: 'file' }, { k: 'specArb', l: 'Заключение арбитража', t: 'file' }, { k: 'docs', l: 'Документы по партии', t: 'list' }, { k: 'confirmedBy', l: 'Кто подтвердил итог', t: 'ref', ref: 'users' }, { k: 'confirmedAt', l: 'Когда подтверждён', t: 'date' }, ...LOT_METAL_FIELDS(), { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
   { key: 'accruals', name: 'Начисления', sec: 'proc', stage: 'mvp1', desc: 'Плановые и фактические начисления металла на учётный счёт по партии и правилу; исполненное начисление порождает транзакцию.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'lotId', l: 'Партия', t: 'ref', ref: 'lots', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments' }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'prelim · final', key: true }, { k: 'seq', l: 'Очерёдность', t: 'num' }, { k: 'ruleId', l: 'Правило', t: 'ref', ref: 'rules' }, { k: 'share', l: 'Доля правила на момент приёмки, % («срез»)', t: 'pct' }, { k: 'accountId', l: 'Учётный счёт металла', t: 'ref', ref: 'accounts', key: true }, { k: 'planDate', l: 'Дата план', t: 'date', key: true }, { k: 'planMass', l: 'Масса план, г', t: 'num', key: true }, { k: 'calcMass', l: 'Расчётная масса (итог − предв.), г', t: 'num' }, { k: 'factDate', l: 'Дата факт', t: 'date' }, { k: 'factMass', l: 'Масса факт, г', t: 'num', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Ждёт итоговых показателей · Исполнено · Отменено', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets' }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors' }, { k: 'comment', l: 'Комментарий', t: 'text' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets' }] },
 
   /* ---------- реализация ---------- */
@@ -5362,11 +5397,20 @@ function viewMetalPlan() {
       </tbody></table></div></div>`).join('');
     body = `<div class="panel"><div class="pt"><h2>Сколько сможем продать к дате</h2><span class="muted small">свободно ${startLabel} (с учётом проданного вперёд) + выход нарастающим итогом; красный столбик — продано больше, чем выйдет</span></div><div class="grid2">${charts}</div></div>${tbl}`;
   }
-  return `${pageHeader({ title: 'План выхода металла', subtitle: 'Когда и сколько аффинированного металла выйдет на счета.' })}${toolbar}${kpis}${withForecast ? planGapsNote(sh => canSee(sh.groupId) && isRefinery(sh.procId) && (!assetF || lotsOf(sh.id).some(l => l.assetId === assetF))) : ''}${body}`;
+  return `${pageHeader({ title: 'План выхода металла', subtitle: 'Когда и сколько аффинированного металла выйдет на счета.' })}${toolbar}${kpis}${withForecast ? planGapsNote(sh => canSee(sh.groupId) && isRefinery(sh.procId) && (!assetF || activeLotsOf(sh).some(l => l.assetId === assetF))) : ''}${body}`;
 }
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.16', items: [
+    'Плановые партии и партии по спецификации теперь разные записи одной отгрузки. Спецификация не правит плановые партии, а заводит свои — форма открывается пустой, как обычно',
+    'Отгрузка плановая, пока в ней только плановые партии. С первой спецификацией она становится фактической и идёт по статусам; плановые партии сохраняются как план и в расчёты больше не идут',
+    'В карточке фактической отгрузки появился блок «План и факт»: по плану, по спецификациям, отклонение',
+    'Плановые партии получают свои номера с буквой «П» (ОТ-031/П1); партии по спецификации нумеруются с единицы',
+    'Плановые партии отгрузки, по которой внесена спецификация, в общем списке «Партии» не показываются: они видны в карточке отгрузки, в блоке «План и факт»',
+    'Исправлено: отгрузка с отменённой плановой партией не доходила до статуса «Завершена переработка»',
+    'Партии, заменённые спецификацией в прежних версиях, при открытии разделяются на плановую и фактическую',
+  ] },
   { v: '1.9.15', items: [
     'Плановую отгрузку видно сразу: у неё плашка статуса пунктиром и со словом «Плановая» — в списке, в карточке и в канбане',
     'В разделе «Начисления» прогноз по умолчанию показывает только партии со спецификацией; плановые включаются переключателем',
@@ -5844,7 +5888,7 @@ function runAction(act, r, el) {
       return openForm({ title: 'Перевести в «Архивный»: ' + pcNo(c), tag: stage('mvp1', '6.4'),
         note: '<div class="note info">Период договора закончился или его заменяет новая редакция. По архивному договору по-прежнему находятся приёмки, дата которых попадает в его период, — в том числе внесённые задним числом. Сам по дате окончания договор в архив не уходит: перевод — вручную (6.4).</div>',
         fields: [{ name: 'dateTo', label: 'Действует по', type: 'date', value: def, required: true, max: c.dateTo, hint: 'сейчас по ' + fmtD(c.dateTo) + '; период не продлевается' }],
-        live: v => { if (!v.dateTo) return ''; const n = DB.lots.filter(l => !ACCEPTED_STATUSES.includes(l.status) && l.status !== 'Отмена отправки' && l.assetId === c.assetId).filter(l => { const sh = shipment(l.shipmentId); return sh && sh.procId === c.procId && pcHasProduct(c, sh.productId); }).length; return `<div class="lr"><span>Период договора</span><b>${fmtD(c.dateFrom)} – ${fmtD(v.dateTo)}</b></div>` + (n ? `<div class="lr"><span>Ещё не принятых партий по этой связке</span><b class="${v.dateTo < DB.today ? 'warn' : ''}">${n}${v.dateTo < DB.today ? ' — на приёмку после ' + fmtD(v.dateTo) + ' нужен новый действующий договор' : ''}</b></div>` : ''); },
+        live: v => { if (!v.dateTo) return ''; const n = DB.lots.filter(l => !ACCEPTED_STATUSES.includes(l.status) && l.status !== 'Отмена отправки' && !planSuperseded(l) && l.assetId === c.assetId).filter(l => { const sh = shipment(l.shipmentId); return sh && sh.procId === c.procId && pcHasProduct(c, sh.productId); }).length; return `<div class="lr"><span>Период договора</span><b>${fmtD(c.dateFrom)} – ${fmtD(v.dateTo)}</b></div>` + (n ? `<div class="lr"><span>Ещё не принятых партий по этой связке</span><b class="${v.dateTo < DB.today ? 'warn' : ''}">${n}${v.dateTo < DB.today ? ' — на приёмку после ' + fmtD(v.dateTo) + ' нужен новый действующий договор' : ''}</b></div>` : ''); },
         submit: v => { archiveProcContract(c, v.dateTo); toast('Договор переведён в «Архивный»', 'ok'); }, submitLabel: 'В архив' }); }
     case 'cancelProcContract': { const c = procContract(id), n = DB.lots.filter(l => l.procContractId === id).length;
       return reasonForm('Отменить договор ' + pcNo(c) + '?', 'Ошибочный договор не удаляется, а получает статус «Отменённый»: для начислений он больше не используется.' + (n ? ` По договору уже принято партий: ${n}. Их начисления остаются связаны с ним — исправляет их администратор вручную (6.4).` : ''), reason => { cancelProcContract(c, reason); toast('Договор отменён', 'ok'); }, 'Причина отмены'); }
