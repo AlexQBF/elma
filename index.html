@@ -130,6 +130,7 @@ h3{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.04
 .badge.blue{background:var(--accent-bg);color:var(--accent)}
 .badge.green{background:var(--green-bg);color:var(--green)}
 .badge.amber{background:var(--amber-bg);color:var(--amber)}
+.badge.plan{background:transparent;border:1px dashed var(--amber);color:var(--amber);padding:1px 7px}
 .badge.red{background:var(--red-bg);color:var(--red)}
 .badge.violet{background:var(--violet-bg);color:var(--violet)}
 .badge.grey{background:var(--grey-bg);color:#4b5563}
@@ -391,6 +392,7 @@ body.theme-elma .menu .hd{font-size:12px}
 /* плашки → текст */
 body.theme-elma .badge{background:none!important;color:#1f2937!important;padding:0;border-radius:0;font-weight:400;font-size:inherit}
 body.theme-elma .badge.outline{border:0}
+body.theme-elma .badge.plan{color:#9a5b00!important;border:0;border-bottom:1px dashed #c98a1a}
 body.theme-elma .metal{background:none;color:#1f2937;padding:0;font-weight:400;font-size:inherit}
 body.theme-elma .stage{background:none;color:#8c94a0;border:1px solid #dfe4ea;font-weight:400;letter-spacing:0;padding:0 5px;font-size:11px}
 body.theme-elma .neg{color:#c0392b;font-weight:400}
@@ -729,11 +731,18 @@ body.theme-elma .secmenu .ver-foot{margin:22px 16px 10px;font-size:11px;color:#9
 
 /* строки спецификации в форме */
 .fld-html{display:block}
+input.numfmt{font-variant-numeric:tabular-nums;word-spacing:.08em}
+.lots-choice{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:4px 0}
+.lots-choice>div{border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+.lots-choice .small{margin-top:8px}
+@media(max-width:720px){.lots-choice{grid-template-columns:1fr}}
 body.theme-elma .form .fld.fld-html{display:block}
 .spec-rows{width:100%;margin:0;table-layout:fixed}
 .spec-rows th:nth-child(1){width:19%}.spec-rows th:nth-child(2){width:21%}.spec-rows th:nth-child(3),.spec-rows th:nth-child(4),.spec-rows th:nth-child(5){width:12%}.spec-rows th:nth-child(6),.spec-rows th:nth-child(7){width:8%}.spec-rows th:nth-child(8){width:34px}
 .spec-rows td.calc{color:var(--muted);white-space:nowrap}
 .spec-rows td{padding:4px 5px;vertical-align:middle}
+.spec-rows tr.has-was td{border-bottom:0;padding-bottom:1px}
+.spec-rows tr.sp-was td{padding:0 6px 6px}
 .spec-rows th{padding:5px 5px;white-space:nowrap}
 .spec-rows input,.spec-rows select{width:100%;min-width:0;padding:5px 7px;font-size:13px;box-sizing:border-box}
 .spec-rows td.num input{text-align:right}
@@ -1101,42 +1110,83 @@ function setShipLag(sh, days) {
 function activeLotsOf(sh) { return DB.lots.filter(l => l.shipmentId === sh.id && l.status !== 'Отмена отправки'); }
 function draftLotsOf(sh) { return activeLotsOf(sh).filter(l => l.noSpec); }
 function isPlanShip(sh) { return draftLotsOf(sh).length > 0; }                                   // есть партии без спецификации
+const NO_SPEC_STATUSES = ['Планируется', 'Отмена отправки'];   // v1.9.11: всё, что доступно отгрузке и партии без спецификации
+function shipHasSpec(sh) {   // спецификация есть: хотя бы одна партия по спецификации и ни одной действующей партии без неё. У отменённой отгрузки смотрим все партии — они вернутся вместе с ней
+  const ls = DB.lots.filter(l => l.shipmentId === sh.id), live = sh.status === 'Отмена отправки' ? ls : ls.filter(l => l.status !== 'Отмена отправки');
+  return live.some(l => !l.noSpec) && !live.some(l => l.noSpec);
+}
+function statusChoices(kind, rec) {   // ручная смена статуса: без спецификации — только «Планируется» и «Отмена отправки» (плюс текущий, чтобы он был виден)
+  const all = STATUS_SETS[kind] || [];
+  const lim = (kind === 'shipment' && !shipHasSpec(rec)) || (kind === 'lot' && rec.noSpec);
+  return lim ? all.filter(s => NO_SPEC_STATUSES.includes(s) || s === rec.status) : all;
+}
+function setLotStatus(l, status) {   // администратор, MVP-1: статус партии как поле
+  if (l.noSpec && !NO_SPEC_STATUSES.includes(status)) throw new Error('Партия без спецификации: её нельзя отправить. Доступны только «Планируется» и «Отмена отправки».');
+  l.status = status; postLot(l); logEvent('lot', l.id, 'Статус изменён вручную: ' + status);
+}
 function noSpecShip(sh) { return sh.status === 'Планируется' && (isPlanShip(sh) || !activeLotsOf(sh).length); }
 function planLots(sh) { return activeLotsOf(sh); }
-function lotRefOf(l) { return refLink('lot', l.id) + (l.noSpec ? ' <span class="muted small">без спецификации</span>' : ''); }
-function fcLotCell(r) { return refLink('lot', r.lotId) + (r.estimate ? ' <span class="muted small">без спецификации</span>' : ''); }
+function lotRefOf(l) { return refLink('lot', l.id) + (l.noSpec ? ' <span class="muted small">по плану</span>' : ''); }
+function fcLotCell(r) { return refLink('lot', r.lotId) + (r.estimate ? ' <span class="muted small">по плану</span>' : ''); }
 function ligOf(lots) { return lots.some(l => l.ligMass > 0) ? sum(lots, l => l.ligMass || 0) : null; }   // лигатура у партий без спецификации необязательна
 function draftRowText(r) { const src = resolveSource(r.assetId, r.sourceId); return `${assetName(r.assetId)}${src !== r.assetId ? ' (от: ' + assetName(src) + ')' : ''} — Au ${fmtKg(r.Au)}, Ag ${fmtKg(r.Ag)}`; }
 function draftKey(assetId, sourceId) { return assetId + '|' + resolveSource(assetId, sourceId); }
 function draftChem(r) { const lig = r.lig > 0 ? r1(r.lig) : null; return { noSpec: true, assetId: r.assetId, sourceId: r.sourceId || null, ligMass: lig, Au_mass: r.Au || 0, Ag_mass: r.Ag || 0, Au_conc: lig ? r2((r.Au || 0) / lig * 100) : null, Ag_conc: lig ? r2((r.Ag || 0) / lig * 100) : null }; }
-function checkDraftRows(procId, rows, allowEmpty) {
-  const out = (rows || []).filter(r => r.assetId || r.Au != null || r.Ag != null || r.lig != null).map(r => ({ assetId: r.assetId, sourceId: r.sourceId || null, Au: r.Au == null ? 0 : r1(r.Au), Ag: r.Ag == null ? 0 : r1(r.Ag), lig: r.lig == null || r.lig === '' ? null : r1(r.lig) }));
-  if (!out.length) { if (allowEmpty) return out; throw new Error('Внесите ХЧ металла: собственник и примерно сколько золота и серебра.'); }
-  out.forEach(r => { if (!r.assetId || !asset(r.assetId)) throw new Error('В каждой строке укажите собственника или уберите пустую строку.'); if (r.Au < 0 || r.Ag < 0 || r.lig < 0) throw new Error('Масса не может быть отрицательной.'); if (!(r.Au > 0) && !(r.Ag > 0)) throw new Error(`${assetName(r.assetId)}: укажите примерную массу золота или серебра.`); if (r.lig != null && r.lig > 0 && r.Au + r.Ag > r.lig + 0.05) throw new Error(`${assetName(r.assetId)}: золота и серебра вместе больше, чем лигатуры.`); });
-  if (new Set(out.map(r => draftKey(r.assetId, r.sourceId))).size !== out.length) throw new Error('Две строки с одним собственником и происхождением — объедините их.');
+function checkDraftRows(procId, rows, allowEmpty, strict) {   // strict — ввод из формы: лигатура обязательна (заказчик вносит её всегда)
+  const out = (rows || []).filter(r => r.assetId || r.Au != null || r.Ag != null || r.lig != null).map(r => ({ lotId: r.lotId || null, assetId: r.assetId, sourceId: r.sourceId || null, Au: r.Au == null ? 0 : r1(r.Au), Ag: r.Ag == null ? 0 : r1(r.Ag), lig: r.lig == null || r.lig === '' ? null : r1(r.lig) }));
+  if (!out.length) { if (allowEmpty) return out; throw new Error('Внесите партии по плану: собственник, лигатура, золото и серебро.'); }
+  out.forEach(r => { if (!r.assetId || !asset(r.assetId)) throw new Error('В каждой строке укажите собственника или уберите пустую строку.'); if (r.Au < 0 || r.Ag < 0 || r.lig < 0) throw new Error('Масса не может быть отрицательной.'); if (!(r.Au > 0) && !(r.Ag > 0)) throw new Error(`${assetName(r.assetId)}: укажите массу золота или серебра по плану.`); if (strict && !(r.lig > 0)) throw new Error(`${assetName(r.assetId)}: укажите лигатурную массу.`); if (r.lig != null && r.lig > 0 && r.Au + r.Ag > r.lig + 0.05) throw new Error(`${assetName(r.assetId)}: золота и серебра вместе больше, чем лигатуры.`); });
+  /* v1.9.14: несколько плановых партий одного собственника и происхождения — можно: каждая строка — своя партия */
   const miss = [...new Set(out.filter(r => !hasAnyProcContract(r.assetId, procId)).map(r => assetName(r.assetId)))];
   if (miss.length) throw new Error(`Нет договора переработки: собственник ${miss.join(', ')}, переработчик ${procName(procId)}. Сначала заведите договор (достаточно статуса «Проект»).`);
   return out;
 }
-function updateDraftLot(l, r) {
-  const sh = shipment(l.shipmentId), c = draftChem(r);
+function lotWhoText(assetId, sourceId) { const src = resolveSource(assetId, sourceId); return assetName(assetId) + (src !== assetId ? ' (от: ' + assetName(src) + ')' : ''); }
+function lotChangeText(was, l) {   // «было → стало» для истории партии
+  const out = [];
+  if (was.assetId !== l.assetId || resolveSource(was.assetId, was.sourceId) !== l.sourceId) out.push(`${lotWhoText(was.assetId, was.sourceId)} → ${lotWhoText(l.assetId, l.sourceId)}`);
+  if (was.Au !== l.Au_mass_our) out.push(`Au ${fmtKg(was.Au)} → ${fmtKg(l.Au_mass_our)}`);
+  if (was.Ag !== l.Ag_mass_our) out.push(`Ag ${fmtKg(was.Ag)} → ${fmtKg(l.Ag_mass_our)}`);
+  if ((was.lig || null) !== (l.ligMass || null)) out.push(`лигатура ${fmtKg(was.lig || null)} → ${fmtKg(l.ligMass || null)}`);
+  return out.join(', ');
+}
+function lotWas(l) { return { assetId: l.assetId, sourceId: l.sourceId, Au: l.Au_mass_our, Ag: l.Ag_mass_our, lig: l.ligMass }; }
+/* v1.9.14: журнал плана. Плановая партия помнит, какой она была по плану отгрузок и когда план меняли (одна запись на учётный день).
+   После спецификации журнал остаётся у партии: из него потом строится «план-факт» и срез плана на дату. Отчёты — позже, данные копятся уже сейчас. */
+function planSnap(l) { return { at: DB.today, by: DB.currentUserId, assetId: l.assetId, sourceId: l.sourceId, lig: l.ligMass == null ? null : l.ligMass, Au: l.Au_mass_our, Ag: l.Ag_mass_our }; }
+function planPush(l) { const log = l.planLog = l.planLog || [], last = log[log.length - 1], snap = planSnap(l); if (last && !last.cancelled && last.at === snap.at) log[log.length - 1] = snap; else log.push(snap); }
+function lotPlan(l) { const p = (l.planLog || []).filter(x => !x.cancelled); return p.length ? p[p.length - 1] : null; }   // последний план перед фактом
+function shipPlanPush(sh) { const log = sh.planLog = sh.planLog || [], snap = { at: DB.today, by: DB.currentUserId, sentPlan: sh.sentPlan, fromLocId: sh.fromLocId, procId: sh.procId, productId: sh.productId }, last = log[log.length - 1]; if (last && last.at === snap.at) log[log.length - 1] = snap; else if (!last || ['sentPlan', 'fromLocId', 'procId', 'productId'].some(k => last[k] !== snap[k])) log.push(snap); }
+function updateDraftLot(l, r) {   // меняются не только массы, но и собственник с происхождением — партия та же
+  const sh = shipment(l.shipmentId), c = draftChem(r), was = lotWas(l);
+  l.assetId = r.assetId; l.groupId = asset(r.assetId).groupId; l.sourceId = resolveSource(r.assetId, r.sourceId);
   l.ligMass = c.ligMass; METALS.forEach(m => { l[m + '_mass_our'] = r1(c[m + '_mass']); l[m + '_conc_our'] = c[m + '_conc']; });
   const pc = planProcContract(l.assetId, sh.procId, sh.productId, lotContractDate(sh)); l.extrPlan = pc ? estExtr(pc.c.id, chemOf(l, 'our')) : null; calcPlannedYield(l);
+  const ch = lotChangeText(was, l); if (ch) { planPush(l); logEvent('lot', l.id, 'План изменён: ' + ch); }
 }
-function removeDraftLot(l) {   // строка без спецификации — цифра плана, а не документ: за ней нет ни проводок, ни начислений, поэтому убирается совсем
-  if (!l.noSpec) throw new Error('Убрать можно только партию без спецификации.');
+function removeDraftLot(l) {   // v1.9.14: плановая партия не поехала — не удаляется, а отменяется и остаётся в плане (для сравнения с фактом). Удаляется только строка, заведённая сегодня же: это опечатка, в план она не попадала
+  if (!l.noSpec) throw new Error('Убрать можно только плановую партию без спецификации.');
   if (DB.accruals.some(a => a.lotId === l.id)) throw new Error('По партии есть начисления.');
-  DB.transactions = DB.transactions.filter(t => t.lotId !== l.id); DB.lots = DB.lots.filter(x => x !== l);
+  if (l.planAt === DB.today && (l.planLog || []).length <= 1) { DB.transactions = DB.transactions.filter(t => t.lotId !== l.id); DB.lots = DB.lots.filter(x => x !== l); return 'deleted'; }
+  l.status = 'Отмена отправки'; (l.planLog = l.planLog || []).push({ at: DB.today, by: DB.currentUserId, cancelled: true }); logEvent('lot', l.id, 'Убрана из плана отгрузки: не поедет'); return 'cancelled';
 }
-function setDraftLots(sh, rows) {   // «ХЧ без спецификации»: строки формы → партии без спецификации
-  if (sh.status !== 'Планируется') throw new Error(`ХЧ без спецификации вносится, пока отгрузка в статусе «Планируется» (сейчас «${sh.status}»).`);
-  const drafts = draftLotsOf(sh), clean = checkDraftRows(sh.procId, rows, drafts.length > 0);   // все строки убраны — партии без спецификации снимаются
-  const taken = activeLotsOf(sh).filter(l => !l.noSpec).map(l => draftKey(l.assetId, l.sourceId));
-  clean.forEach(r => { if (taken.includes(draftKey(r.assetId, r.sourceId))) throw new Error(`${assetName(r.assetId)}: по этому собственнику и происхождению уже есть партия по спецификации.`); });
-  clean.forEach(r => { const l = drafts.find(x => draftKey(x.assetId, x.sourceId) === draftKey(r.assetId, r.sourceId)); if (l) updateDraftLot(l, r); else addLot(sh, draftChem(r)); });
-  const gone = drafts.filter(x => !clean.some(r => draftKey(r.assetId, r.sourceId) === draftKey(x.assetId, x.sourceId)));
+function setDraftLots(sh, rows, strict) {   // «Партии по плану»: строки формы → плановые партии. Строка помнит свою партию (lotId)
+  if (sh.status !== 'Планируется') throw new Error(`План правится, пока отгрузка в статусе «Планируется» (сейчас «${sh.status}»).`);
+  const drafts = draftLotsOf(sh), clean = checkDraftRows(sh.procId, rows, drafts.length > 0, strict);   // все строки убраны — плановые партии снимаются
+  const used = new Set();
+  clean.forEach(r => { const l = r.lotId && drafts.find(x => x.id === r.lotId); if (l) { r.lot = l; used.add(l); } });
+  clean.forEach(r => { if (r.lot) return; const l = drafts.find(x => !used.has(x) && draftKey(x.assetId, x.sourceId) === draftKey(r.assetId, r.sourceId)); if (l) { r.lot = l; used.add(l); } });
+  const gone = drafts.filter(x => !used.has(x));
+  clean.forEach(r => { if (r.lot) updateDraftLot(r.lot, r); else addLot(sh, draftChem(r)); });
   gone.forEach(removeDraftLot);
-  logEvent('shipment', sh.id, 'ХЧ без спецификации: ' + (clean.length ? '' : 'строк нет') + clean.map(draftRowText).join('; ') + (gone.length ? `. Убраны строки: ${gone.map(x => x.id).join(', ')}` : ''));
+  logEvent('shipment', sh.id, 'План: ' + (clean.length ? '' : 'партий нет') + clean.map(draftRowText).join('; ') + (gone.length ? `. Убраны из плана: ${gone.map(x => x.id).join(', ')}` : ''));
+}
+/* спецификация ↔ план: строка спецификации помнит свою плановую партию; остальные сопоставляются по собственнику и происхождению, каждая плановая партия — не больше одного раза. Возвращает плановые партии, не вошедшие в спецификацию */
+function matchPlanRows(own, drafts) {
+  const used = new Set();
+  own.forEach(o => { o.into = o.lotId ? drafts.find(x => x.id === o.lotId) || null : null; if (o.into) used.add(o.into); });
+  own.forEach(o => { if (o.into) return; o.into = drafts.find(x => !used.has(x) && draftKey(x.assetId, x.sourceId) === draftKey(o.assetId, o.sourceId)) || null; if (o.into) used.add(o.into); });
+  return drafts.filter(x => !used.has(x));
 }
 const ACCEPTED_STATUSES = ['В переработке', 'Завершена переработка'];
 function isAccepted(sh) { return ACCEPTED_STATUSES.includes(sh.status); }
@@ -1148,13 +1198,13 @@ function arriveShipment(sh, dateIso) {
   if (sh.sentFact && dateIso < sh.sentFact) throw new Error(`Дата прибытия ${fmtD(dateIso)} раньше даты отправки ${fmtD(sh.sentFact)}.`);
   sh.arrFact = dateIso; sh.status = 'Прибыла';
   sh.acceptPlan = addDays(dateIso, shipLag(sh));   // v1.9.7: срок приёмки — из отгрузки
-  DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => { l.status = 'Прибыла'; });
+  DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => { if (l.noSpec) return; l.status = 'Прибыла'; });
   logEvent('shipment', sh.id, `Отгрузка прибыла на площадку переработчика ${fmtD(dateIso)}; плановая дата приёмки ${fmtD(sh.acceptPlan)}`);
 }
 
 /* ---------- Приёмка в переработку (А5): фиксация договора, условия партий, плановые начисления ---------- */
 function acceptShipment(sh, dateIso) {
-  if (draftLotsOf(sh).length) throw new Error('В отгрузке есть партии без спецификации — сначала добавьте спецификацию.');
+  if (draftLotsOf(sh).length) throw new Error('В отгрузке есть плановые партии без спецификации — сначала добавьте спецификацию.');
   if (sh.status !== 'Прибыла') throw new Error(`Приёмка отмечается для отгрузки в статусе «Прибыла» (сейчас «${sh.status}»).`);
   if (dateIso > DB.today) throw new Error('Дата приёмки не может быть позже учётной даты.');
   if (sh.arrFact && dateIso < sh.arrFact) throw new Error(`Дата приёмки ${fmtD(dateIso)} раньше даты прибытия ${fmtD(sh.arrFact)}.`);
@@ -1299,7 +1349,7 @@ function createShipment(data) {
   const sh = { id: nextNo('ОТ', 3), status: 'Отправлена', procContractId: null, arrFact: null, acceptPlan: null, acceptFact: null, endPlan: null, endFact: null, cancelReason: '', method: 'Автотранспорт', acceptLagDays: ACCEPT_LAG_DEFAULT, ...data };
   delete sh.kind; delete sh.estimate;
   if (!(shipLag(sh) >= 0)) throw new Error('Срок приёмки — число дней, не меньше 0.');
-  if (sh.status === 'Планируется') { sh.sentFact = sh.sentPlan; sh.arrPlan = sh.arrPlan || planArrival(sh, sh.sentPlan); }   // плановая отгрузка: факт = план до смены статуса
+  if (sh.status === 'Планируется') { sh.sentFact = sh.sentPlan; sh.arrPlan = sh.arrPlan || planArrival(sh, sh.sentPlan); shipPlanPush(sh); }   // плановая отгрузка: факт = план до смены статуса
   delete sh.assetId;   // v1.7: собственник на партии
   { const from = locById(sh.fromLocId); sh.groupId = data.groupId || (from && from.ownerAsset ? asset(from.ownerAsset).groupId : (user(DB.currentUserId).groupId) || DB.groups[0].id); }
   DB.shipments.push(sh);
@@ -1309,10 +1359,10 @@ function createShipment(data) {
 function planArrival(sh, dateIso) { const term = DB.deliveryTerms.find(t => t.fromLocId === sh.fromLocId && t.toLocId === (locOfProcessor(sh.procId) || {}).id && t.method === (sh.method || 'Автотранспорт')); return term && dateIso ? addDays(dateIso, term.days) : null; }
 function dispatchShipment(sh, dateIso) { // отгрузка в «Планируется» (со спецификацией) отправлена: факт отправки открывается для редактирования
   if (sh.status !== 'Планируется') throw new Error(`Отправка отмечается для отгрузки в статусе «Планируется» (сейчас «${sh.status}»).`);
-  if (isPlanShip(sh)) throw new Error('Сначала добавьте спецификацию: без неё отгрузку нельзя отметить отправленной.');
+  if (!shipHasSpec(sh)) { const dr = draftLotsOf(sh); throw new Error(dr.length ? `Сначала добавьте спецификацию на плановые партии (${dr.map(l => l.id + ' ' + assetName(l.assetId)).join(', ')}) или уберите их: без спецификации отгрузку нельзя отметить отправленной.` : 'Сначала добавьте спецификацию: без неё отгрузку нельзя отметить отправленной.'); }   // v1.9.11: и когда партий нет совсем
   if (dateIso > DB.today) throw new Error('Фактическая дата отправки не может быть позже учётной даты.');
   sh.sentFact = dateIso; sh.status = 'Отправлена'; sh.arrPlan = planArrival(sh, dateIso) || sh.arrPlan;
-  DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => { l.status = 'Отправлена'; postLot(l); });
+  DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => { if (l.noSpec) return; l.status = 'Отправлена'; postLot(l); });
   logEvent('shipment', sh.id, `Отправлена ${fmtD(dateIso)}` + (sh.sentPlan !== dateIso ? ` (план был ${fmtD(sh.sentPlan)})` : '') + (sh.arrPlan ? `; плановое прибытие ${fmtD(sh.arrPlan)}` : ''));
 }
 /* Прогноз начислений (v1.6): по отгрузкам, ещё не принятым в переработку, — от ожидаемой даты приёмки по правилам действующего договора.
@@ -1347,7 +1397,7 @@ function accountPlanRows(acc, from, to) {
   const opening = balanceOnDate(acc.id, addDays(from, -1));
   accountTxs(acc.id).filter(t => t.date >= from && t.date <= to).forEach(t => rows.push({ date: t.date, kind: 'факт', qty: t.qty, ref: t, text: t.comment || t.type }));
   DB.accruals.filter(a => a.accountId === acc.id && a.status === 'Планируется' && a.planDate >= from && a.planDate <= to).forEach(a => rows.push({ date: a.planDate, kind: 'план', qty: a.calcMass != null ? a.calcMass : a.planMass, ref: a, text: `${a.type === 'prelim' ? 'Предварительное' : 'Финальное'} начисление по партии ${a.lotId}` + (a.type === 'final' && !lot(a.lotId).finalConfirmed ? ' (итоги не подтверждены)' : '') }));
-  forecastForAccount(acc).filter(f => f.planDate >= from && f.planDate <= to).forEach(f => rows.push({ date: f.planDate, kind: 'прогноз', qty: f.planMass, ref: f, text: `${f.type === 'prelim' ? 'Предварительное' : 'Финальное'} начисление по партии ${f.lotId} (отгрузка «${f.shipStatus}»${f.estimate ? ', без спецификации' : ''}, приёмка ожидается ${fmtD(f.acceptDate)})` }));
+  forecastForAccount(acc).filter(f => f.planDate >= from && f.planDate <= to).forEach(f => rows.push({ date: f.planDate, kind: 'прогноз', qty: f.planMass, ref: f, text: `${f.type === 'prelim' ? 'Предварительное' : 'Финальное'} начисление по партии ${f.lotId} (отгрузка «${f.shipStatus}»${f.estimate ? ', по плану' : ''}, приёмка ожидается ${fmtD(f.acceptDate)})` }));
   rows.sort((a, b) => cmpDate(a.date, b.date) || ['факт', 'план', 'прогноз'].indexOf(a.kind) - ['факт', 'план', 'прогноз'].indexOf(b.kind));
   let bal = opening; rows.forEach(r => { bal = r1(bal + r.qty); r.balance = bal; });
   return { opening, rows, closing: bal };
@@ -1373,7 +1423,8 @@ function addLot(sh, chem) {
   const pc = planProcContract(assetId, sh.procId, sh.productId, lotContractDate(sh)), c = pc && pc.c;
   if (c) { l.extrPlan = (l.noSpec ? estExtr : pickExtr)(c.id, chemOf(l, 'our')); if (isAccepted(sh) && pc.exact) l.procContractId = c.id; }
   calcPlannedYield(l);
-  if (into) { l.outputProductId = into.outputProductId; DB.lots[DB.lots.indexOf(into)] = l; logEvent('lot', l.id, `Уточнена по спецификации ${specNo}: Au ${fmtKg(into.Au_mass_our)} → ${fmtKg(l.Au_mass_our)}, Ag ${fmtKg(into.Ag_mass_our)} → ${fmtKg(l.Ag_mass_our)}`); calcPlannedYield(l); }
+  if (l.noSpec) { l.planAt = DB.today; planPush(l); }   // v1.9.14: журнал плана
+  if (into) { l.outputProductId = into.outputProductId; l.planLog = into.planLog && into.planLog.length ? into.planLog : [planSnap(into)]; l.planAt = into.planAt || null; l.specAt = DB.today; DB.lots[DB.lots.indexOf(into)] = l; logEvent('lot', l.id, `Уточнена по спецификации ${specNo}: ` + (lotChangeText(lotWas(into), l) || 'массы те же')); calcPlannedYield(l); }
   else DB.lots.push(l);
   postLot(l);
   return l;
@@ -1385,7 +1436,7 @@ function splitSpecLots(sh, spec) {
   if (owners.length < 1) throw new Error('Укажите хотя бы одного собственника.');
   /* строка спецификации = собственник × происхождение; один собственник может идти несколькими строками с разными источниками (ПМ: РА 015/019/002/009) */
   owners.forEach(o => { o.sourceId = resolveSource(o.assetId, o.sourceId); });
-  if (new Set(owners.map(o => o.assetId + '|' + o.sourceId)).size !== owners.length) throw new Error('Строки повторяются: один и тот же собственник и происхождение указаны дважды — объедините доли в одну строку.');
+  if (new Set(owners.map(o => o.assetId + '|' + o.sourceId)).size !== owners.length) throw new Error('Строки повторяются: один и тот же собственник и происхождение указаны дважды — если это одна партия, объедините в одну строку; если разные — оставьте здесь одну, остальные уберите из формы и добавьте на них отдельные спецификации.');
   const sAu = r1(sum(owners, o => Number(o.shareAu) || 0)), sAg = r1(sum(owners, o => Number(o.shareAg) || 0));
   if (Math.abs(sAu - 100) > 0.01 || Math.abs(sAg - 100) > 0.01) throw new Error(`Доли должны давать 100 % по каждому металлу: золото ${sAu} %, серебро ${sAg} %.`);
   const auTot = spec.Au_mass != null ? spec.Au_mass : r1(spec.ligMass * spec.Au_conc / 100), agTot = spec.Ag_mass != null ? spec.Ag_mass : r1(spec.ligMass * spec.Ag_conc / 100);
@@ -1728,7 +1779,21 @@ function isAdmin() { return user(DB.currentUserId).role === 'admin'; }
 
 /* ---------- Форматирование ---------- */
 /* поля ввода граммов с разделением разрядов: показываем «14 702,8», читаем и «14702.8», и «14 702,8» */
-function fmtIn(x) { if (x == null || x === '' || isNaN(x)) return ''; const dec = Math.min(2, (String(x).split('.')[1] || '').length); return fmtNum(Number(x), dec); }
+function fmtIn(x) { if (x == null || x === '' || isNaN(x)) return ''; const dec = Math.min(2, (String(x).split('.')[1] || '').length); return fmtNum(Number(x), dec).replace(/\u2009/g, GROUP_SEP); }
+const GROUP_SEP = '\u00a0';   // в полях ввода — обычный неразрывный пробел: тонкий (как в таблицах) в поле почти не виден
+/* v1.9.12: разряды видны прямо во время ввода (10000 → 10 000). Каретка остаётся у той же цифры. */
+function liveGroup(el) {
+  const v = el.value, pos = el.selectionStart == null ? v.length : el.selectionStart;
+  const sig = s => s.replace(/[^\d.,\-−]/g, '');
+  const before = sig(v.slice(0, pos)).length;
+  let t = sig(v); const neg = /^[\-−]/.test(t); t = t.replace(/[\-−]/g, '');
+  const k = t.search(/[.,]/); let int = k < 0 ? t : t.slice(0, k); const frac = k < 0 ? '' : t.slice(k + 1).replace(/[.,]/g, '');
+  int = int.replace(/^0+(?=\d)/, '');
+  const out = (neg ? '−' : '') + int.replace(/\B(?=(\d{3})+(?!\d))/g, GROUP_SEP) + (k < 0 ? '' : ',') + frac;
+  if (out === v) return;
+  el.value = out;
+  if (document.activeElement === el && el.setSelectionRange) { let p = 0, c = 0; while (p < out.length && c < before) { if (/[\d,−]/.test(out[p])) c++; p++; } try { el.setSelectionRange(p, p); } catch (e) { /* поле без каретки */ } }
+}
 function parseIn(str) { if (str == null) return null; const t = String(str).replace(/[\s\u00a0\u202f]/g, '').replace(',', '.').replace('−', '-'); if (t === '') return null; const n = Number(t); return isNaN(n) ? null : n; }
 function fmtNum(x, dec = 0) { if (x == null || isNaN(x)) return '—'; const s = Math.abs(x).toFixed(dec).replace('.', ','); const [i, f] = s.split(','); const ii = i.replace(/\B(?=(\d{3})+(?!\d))/g, ' '); return (x < 0 ? '−' : '') + ii + (f ? ',' + f : ''); }
 function fmtKg(g) { if (g == null) return '—'; if (Math.abs(g) < 0.05) return '0,0 кг'; return fmtNum(Math.round(g) / 1000, 3) + ' кг'; }
@@ -1744,13 +1809,15 @@ function fmtDT(iso) { return iso ? fmtD(iso.slice(0, 10)) + ' ' + iso.slice(11, 
    ============================================================ */
 function editShipment(sh, data) { // некритичные поля — без причины
   Object.assign(sh, data);
-  if (sh.status === 'Планируется' && data.sentPlan) { sh.sentFact = sh.sentPlan; if (!data.arrPlan) sh.arrPlan = planArrival(sh, sh.sentPlan) || sh.arrPlan; }
+  if (sh.status === 'Планируется' && data.sentPlan) { sh.sentFact = sh.sentPlan; if (!data.arrPlan) sh.arrPlan = planArrival(sh, sh.sentPlan) || sh.arrPlan; shipPlanPush(sh); }
   logEvent('shipment', sh.id, 'Отредактированы поля: ' + Object.keys(data).join(', '));
 }
 function changeShipment(sh, data, reason) { // ключевые поля (А38) → перепроведение партий (А4)
   const before = clone(sh);
   Object.assign(sh, data);
-  if (sh.sentFact > DB.today) { Object.assign(sh, before); throw new Error('Фактическая дата отправки не может быть позже учётной даты.'); }
+  const planned = sh.status === 'Планируется';   // v1.9.14: у плановой отгрузки меняется всё — факта ещё нет, дата отправки плановая
+  if (!planned && sh.sentFact > DB.today) { Object.assign(sh, before); throw new Error('Фактическая дата отправки не может быть позже учётной даты.'); }
+  if (planned) { const fr = locById(sh.fromLocId); if (fr && fr.type === 'processor' && fr.ownerProc === sh.procId) { Object.assign(sh, before); throw new Error('Переработчик и локация отправки совпадают.'); } }
   delete sh.assetId;
   const keyChanged = ['procId', 'productId'].some(k => before[k] !== sh[k]);
   const contracts = {};                             // по партиям: договор подбирается по собственнику партии (v1.7)
@@ -1764,6 +1831,8 @@ function changeShipment(sh, data, reason) { // ключевые поля (А38) 
     if (DB.accruals.some(a => a.shipmentId === sh.id && a.status === 'Исполнено' && lot(a.lotId).finalConfirmed)) { Object.assign(sh, before); throw new Error('По партиям отгрузки подтверждены итоги и исполнены финальные начисления — сначала снимите подтверждение (администратор).'); }
     sh.outputProductId = processor(sh.procId).outputProductId; sh.procContractId = Object.values(contracts)[0] ? Object.values(contracts)[0].id : sh.procContractId;
   }
+  if (!isAccepted(sh) && before.procId !== sh.procId) sh.outputProductId = processor(sh.procId).outputProductId;   // тип выходной продукции — по новому переработчику
+  if (planned) { sh.sentFact = sh.sentPlan; if (before.procId !== sh.procId || before.fromLocId !== sh.fromLocId) sh.arrPlan = planArrival(sh, sh.sentPlan) || sh.arrPlan; if (before.fromLocId !== sh.fromLocId) { const fr = locById(sh.fromLocId); if (fr && fr.ownerAsset) sh.groupId = asset(fr.ownerAsset).groupId; } shipPlanPush(sh); }
   const contract = Object.keys(contracts).length ? true : null;
   DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => {
     if (before.procId !== sh.procId) l.outputProductId = sh.outputProductId;
@@ -1784,8 +1853,9 @@ function changeShipment(sh, data, reason) { // ключевые поля (А38) 
   DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => logEvent('lot', l.id, `Перепроведён по изменению отгрузки ${sh.id}: ${diff}. Причина: ${reason}`));
 }
 function setShipmentStatus(sh, status) { // администратор, MVP-1: статус как поле + каскад А3
+  if (!NO_SPEC_STATUSES.includes(status) && !shipHasSpec(sh)) throw new Error('У отгрузки нет спецификации: без неё её нельзя отправить. Доступны только «Планируется» и «Отмена отправки».');   // v1.9.11
   sh.status = status;
-  DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => { if (status !== 'Завершена переработка') l.status = status; postLot(l); });
+  DB.lots.filter(l => l.shipmentId === sh.id).forEach(l => { if (l.noSpec && !NO_SPEC_STATUSES.includes(status)) return; if (status !== 'Завершена переработка') l.status = status; postLot(l); });
   logEvent('shipment', sh.id, 'Статус изменён вручную: ' + status);
 }
 function changeAccrualFact(a, factDate, factMass, reason) {
@@ -2016,7 +2086,7 @@ function emptyDB() {
     today: DEMO_TODAY, nowStamp: DEMO_TODAY + 'T09:00', currentUserId: 'U1',
     groups: [], assets: [], processors: [], carriers: [], locations: [], metals: [], productTypes: [], clients: [], users: [],
     deliveryTerms: [], arbThresholds: [], calendar: [], sources: [], schemaV: 19, params: { payTolerance: 100 },
-    procContracts: [], conditions: [], rules: [], m193: true, m194: true, m196: true, m197: true, m198: true, m1910: true,
+    procContracts: [], conditions: [], rules: [], m193: true, m194: true, m196: true, m197: true, m198: true, m1910: true, m1914: true,
     shipments: [], lots: [], accruals: [],
     deals: [], salesContracts: [], payments: [],
     accounts: [], transactions: [], transfers: [], limits: [], limitAdjustments: [],
@@ -2294,9 +2364,9 @@ function buildDemo() {
     { plan: true, asset: 'A1', from: 'L-A1', proc: 'P1', sent: DT('2026-11-18'), user: 'U1', lots: [], est: [{ asset: 'A1', Au: 32000, Ag: 11000, lig: 45000 }] },   // спецификации ещё нет: ХЧ примерно
     { plan: true, asset: 'A3', from: 'L-A3', proc: 'P2', sent: DT('2026-11-05'), carrier: 'C2', user: 'U1', lots: [L(48000, 70.20, 25.90), L(40000, 72.30, 23.80)] },
     { plan: true, asset: 'A5', from: 'L-A5', proc: 'P2', sent: DT('2026-10-27'), carrier: 'C2', user: 'U4', lots: [L(43000, 71.00, 25.30), L(30000, 70.10, 26.20, { src: 'S3' })] },
-    { plan: true, asset: 'A5', from: 'L-A5', proc: 'P2', sent: DT('2026-11-24'), carrier: 'C2', user: 'U4', lots: [], est: [{ asset: 'A5', Au: 31000, Ag: 11000 }] },
+    { plan: true, asset: 'A5', from: 'L-A5', proc: 'P2', sent: DT('2026-11-24'), carrier: 'C2', user: 'U4', lots: [], est: [{ asset: 'A5', Au: 31000, Ag: 11000, lig: 44000 }] },
     { plan: true, asset: 'A7', from: 'L-A7', proc: 'P2', sent: DT('2026-11-10'), carrier: 'C2', user: 'U4', lots: [L(37000, 70.60, 25.70, { src: 'S4' })] },
-    { plan: true, asset: 'A7', from: 'L-A7', proc: 'P2', sent: DT('2026-12-08'), carrier: 'C2', user: 'U4', lots: [], est: [{ asset: 'A7', Au: 27000, Ag: 9700 }] },
+    { plan: true, asset: 'A7', from: 'L-A7', proc: 'P2', sent: DT('2026-12-08'), carrier: 'C2', user: 'U4', lots: [], est: [{ asset: 'A7', Au: 27000, Ag: 9700, lig: 38500 }] },
     // концентрат обычным ЖД-транспортом (Полиметалл: концентрат — не спецперевозка)
     { asset: 'A7', from: 'L-A7', proc: 'P2', product: 'PT-CONC', sent: DT('2026-09-30'), carrier: 'C3', method: 'ЖД', user: 'U4', lots: [L(2400000, 1.20, 4.50), L(2150000, 0.95, 3.80)] },
   ];
@@ -2475,7 +2545,7 @@ const isElma = () => UI.theme === 'elma';
 /* ---------- хранение ---------- */
 function persist() { try { syncPlanExtr(); } catch (e) { } try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ db: DB, seq: SEQ, saved: new Date().toISOString() })); } catch (e) { } try { if (typeof schedulePush === 'function') schedulePush(); } catch (e) { } }
 function restore() {
-  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; migrate193(); migrate194(); migrate196(); migrate197(); migrate198(); migrate1910(); try { syncPlanExtr(); } catch (e) { } return true; } catch (e) { return false; }
+  try { const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false; const o = JSON.parse(raw); if (!o.db || !o.db.shipments || o.db.schemaV !== 19) return false;   /* v1.9: модель счетов и происхождения изменилась — старые сохранённые данные не переносятся, демонабор собирается заново */ DB = o.db; SEQ = o.seq || {}; UI.savedAt = o.saved; DB.tasks = DB.tasks || []; DB.comments = DB.comments || []; DB.reconciliations = DB.reconciliations || []; DB.sources = DB.sources || []; DB.sources.forEach(x => { if (x.supplier != null) { if (!x.minerName && !x.minerAssetId) x.minerName = x.supplier; delete x.supplier; } }); /* v1.8: «У кого куплено» → добытчик */ if (!DB.users.find(u => u.id === DB.currentUserId)) DB.currentUserId = DB.users[0].id; migrate193(); migrate194(); migrate196(); migrate197(); migrate198(); migrate1910(); migrate1914(); try { syncPlanExtr(); } catch (e) { } return true; } catch (e) { return false; }
 }
 /* v1.9.3: данные, сохранённые версиями 1.9.0–1.9.2 — добавить «Сплав золотой» и пересчитать плановые предварительные начисления на новую базу (доля от массы по нашей химии) */
 function migrate193() {
@@ -2581,6 +2651,13 @@ function migrate1910() {
   });
   DB.m1910 = true;
 }
+/* v1.9.14: журнал плана для уже заведённых плановых партий и отгрузок. Дата первой записи — день переноса: какими они были раньше, система не хранила */
+function migrate1914() {
+  if (DB.m1914) return;
+  DB.lots.forEach(l => { if (l.noSpec && !(l.planLog && l.planLog.length)) { l.planLog = [planSnap(l)]; l.planAt = null; } });
+  DB.shipments.forEach(sh => { if (sh.status === 'Планируется' && !(sh.planLog && sh.planLog.length)) shipPlanPush(sh); });
+  DB.m1914 = true;
+}
 function resetDemo(mode) { try { localStorage.removeItem(STORAGE_KEY); } catch (e) { } if (mode === 'clean') buildClean(); else buildDemo(); UI.savedAt = null; persist(); toast(mode === 'clean' ? 'Чистая система: справочники, договоры переработки и лимиты заведены, документов нет. Начните с отгрузки.' : 'Данные восстановлены в исходное состояние', 'ok', 7000); if (REMOTE_ENABLED && REMOTE.url && REMOTE.auto) remotePush({ all: true }); go('#/overview'); }
 
 /* ---------- утилиты DOM ---------- */
@@ -2605,6 +2682,8 @@ const STATUS_COLOR = {
   'Успешно': 'green', 'Неуспешно': 'red', 'Актуальна': 'green', 'Неактуальна': 'grey', 'Передан покупателю': 'green',
 };
 const badge = (s, extra = '') => `<span class="badge ${STATUS_COLOR[s] || 'violet'} ${extra}">${esc(s)}</span>`;
+/* v1.9.15: плановая отгрузка (статус «Планируется», спецификации ещё нет) — та же плашка статуса, но пунктирным контуром и со словом «Плановая». Ничего лишнего в строке не появляется */
+function shipBadge(sh) { return sh.status === 'Планируется' && noSpecShip(sh) ? '<span class="badge plan" title="Плановая отгрузка: статус «Планируется», спецификации ещё нет">Плановая</span>' : badge(sh.status); }
 const metalTag = m => `<span class="metal ${m}">${m}</span>`;
 const STAGE_TITLE = { mvp1: 'Предусмотрено ТЗ, этап MVP-1', mvp2: 'Предусмотрено ТЗ, этап MVP-2', after: 'После MVP — отложенная функция', proto: 'Предложено для удобства прототипа, в ТЗ не описано', q: 'Спорное допущение прототипа — требует подтверждения бизнесом' };
 const STAGE_LABEL = { mvp1: 'MVP-1', mvp2: 'MVP-2', after: 'После MVP', proto: 'Прототип', q: 'Допущение' };
@@ -2633,7 +2712,7 @@ function autoField(form, v, name, calc) {
   const el = form.elements[name]; if (!el) return;
   if (!el.dataset.autoWired) { el.dataset.autoWired = '1'; el.addEventListener('input', () => { el.dataset.dirty = el.value === '' ? '' : '1'; }); }
   if (el.dataset.dirty) return;
-  const val = calc(v); el.value = val == null || isNaN(val) ? '' : val; v[name] = val == null || isNaN(val) ? null : val;
+  const val = calc(v); el.value = val == null || isNaN(val) ? '' : (el.classList.contains('numfmt') ? fmtIn(val) : val); v[name] = val == null || isNaN(val) ? null : val;
 }
 /* openForm: универсальная форма с живым пересчётом
    cfg: {title, tag, wide, fields:[{name,label,type,options,value,required,hint,readonly,step,min,max,full}], live(values)->html, submit(values), submitLabel, note} */
@@ -2647,7 +2726,7 @@ function openForm(cfg) {
     const id = 'f_' + f.name;
     let ctl;
     const common = `id="${id}" name="${f.name}" ${f.required ? 'required' : ''} ${f.readonly ? 'readonly' : ''}`;
-    if (f.type === 'grams') ctl = `<input type="text" inputmode="decimal" class="numfmt" ${common} value="${esc(fmtIn(f.value))}" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}>`;
+    if (f.type === 'grams') ctl = `<input type="text" inputmode="decimal" autocomplete="off" class="numfmt" ${common} value="${esc(fmtIn(f.value))}" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}>`;
     else if (f.type === 'file') ctl = `<div class="attach" id="${id}_box"><input type="hidden" id="${id}" name="${f.name}" value="${esc(f.value || '')}"><input type="file" id="${id}_pick" style="display:none"><span class="att-chip ${f.value ? '' : 'empty'}" id="${id}_chip">${ICON_CLIP}<span class="att-name">${f.value ? esc(f.value) : 'файл не прикреплён'}</span></span><button type="button" class="btn sm" data-pick="${id}">${f.value ? 'Заменить' : 'Прикрепить'}</button></div>`;
     else if (f.type === 'select') ctl = `<select ${common}>${(f.options || []).map(o => `<option value="${esc(o.value)}" ${String(o.value) === String(f.value) ? 'selected' : ''} ${o.disabled ? 'disabled' : ''}>${esc(o.label)}</option>`).join('')}</select>`;
     else if (f.type === 'multi') ctl = `<div class="multi" id="${id}">${(f.options || []).map(o => `<label class="mchk"><input type="checkbox" name="${f.name}" value="${esc(o.value)}" ${(f.value || []).includes(o.value) ? 'checked' : ''} ${f.readonly || o.disabled ? 'disabled' : ''}><span>${esc(o.label)}</span></label>`).join('')}</div>`;   // v1.9.6: несколько значений (виды сырья)
@@ -2664,7 +2743,11 @@ function openForm(cfg) {
   const refreshLive = () => { if (!cfg.live) return; try { o.querySelector('#liveBox').innerHTML = cfg.live(values(), form); } catch (e) { o.querySelector('#liveBox').innerHTML = `<span class="neg">${esc(e.message)}</span>`; } };
   /* вложение-имитация: диалог выбора файла открывается, в форму попадает только имя файла */
   form.querySelectorAll('[data-pick]').forEach(b => { const id = b.dataset.pick; const pick = form.querySelector('#' + id + '_pick'); b.onclick = () => pick.click(); pick.onchange = () => { const f = pick.files && pick.files[0]; if (!f) return; form.querySelector('#' + id).value = f.name; const chip = form.querySelector('#' + id + '_chip'); chip.classList.remove('empty'); chip.querySelector('.att-name').textContent = f.name; b.textContent = 'Заменить'; refreshLive(); }; });
-  form.addEventListener('change', e => { const el = e.target; if (el && el.classList && el.classList.contains('numfmt')) { const n = parseIn(el.value); el.value = n == null ? "" : fmtIn(n); } }, true); // разряды после ухода из поля
+  const isNumFld = el => el && el.classList && el.classList.contains('numfmt');
+  form.addEventListener('input', e => { if (isNumFld(e.target) && !e.isComposing) liveGroup(e.target); }, true);   // v1.9.12: разряды во время ввода
+  form.addEventListener('keydown', e => { const el = e.target; if (!isNumFld(el) || el.selectionStart !== el.selectionEnd) return; const p = el.selectionStart, v = el.value;   // Backspace / Delete «сквозь» пробел разряда стирают цифру, а не застревают
+    if (e.key === 'Backspace' && p > 0 && /\s/.test(v[p - 1])) el.setSelectionRange(p - 1, p - 1); else if (e.key === 'Delete' && p < v.length && /\s/.test(v[p])) el.setSelectionRange(p + 1, p + 1); }, true);
+  form.addEventListener('change', e => { const el = e.target; if (isNumFld(el)) { const n = parseIn(el.value); el.value = n == null ? "" : fmtIn(n); } }, true); // после ухода из поля — окончательный вид (не больше двух знаков после запятой)
   form.addEventListener('input', refreshLive); form.addEventListener('change', refreshLive); refreshLive();
   const submit = () => {
     const v = values();
@@ -2891,16 +2974,16 @@ function viewOverview() {
 function shipmentCols() {
   return [
     { key: 'id', label: 'Номер', render: r => `<b>${esc(r.id)}</b>`, cls: 'nowrap' },
-    { key: 'status', label: 'Статус', render: r => badge(r.status), sortVal: r => r.status },
+    { key: 'status', label: 'Статус', render: r => shipBadge(r), sortVal: r => r.status + (r.status === 'Планируется' && noSpecShip(r) ? ' 0' : ' 1') },
     { key: 'asset', label: 'Собственники', render: r => { const a = shipOwners(r); return a.length ? a.map(x => esc(assetName(x))).join('<br>') : '<span class="muted">партий нет</span>'; }, sortVal: r => shipOwnerNames(r), cls: 'nowrap' },
     { key: 'from', label: 'Откуда', render: r => locById(r.fromLocId).type === 'processor' ? `<span class="badge violet">${esc(locName(r.fromLocId))}</span>` : `${esc(locName(r.fromLocId).replace(/^Площадка:? /, ''))} <span class="muted small">площадка</span>`, sortVal: r => fromShort(r.fromLocId), cls: 'nowrap' },
     { key: 'stage', label: 'Схема', cls: 'nowrap', sortVal: r => shipmentStage(r).code, render: r => { const st = shipmentStage(r); return `<span class="badge ${st.code === 'direct' ? 'green' : 'violet'}" title="${esc(st.label)}">${esc(st.short)}</span>`; } },
     { key: 'proc', label: 'Переработчик', render: r => `${esc(procShort(r.procId))}${isRefinery(r.procId) ? '' : ' <span class="muted small">промежут.</span>'}`, sortVal: r => procShort(r.procId), cls: 'nowrap' },
     { key: 'product', label: 'Вид сырья', val: r => productType(r.productId).name, cls: 'nowrap' },
-    { key: 'lots', label: 'Партий', num: true, sortVal: r => lotsOf(r.id).length, render: r => lotsOf(r.id).length, total: rows => sum(rows, r => lotsOf(r.id).length) },
-    { key: 'lig', label: 'Лигатурная масса', num: true, sortVal: r => sum(lotsOf(r.id), l => l.ligMass), render: r => fmtKg(ligOf(lotsOf(r.id))), total: sumCol(r => sum(lotsOf(r.id), l => l.ligMass || 0)) },
-    { key: 'au', label: 'Au (наша)', num: true, sortVal: r => lotSumOur(lotsOf(r.id), 'Au'), render: r => isPlanShip(r) ? `<span class="muted" title="примерно: спецификации ещё нет">~${fmtKg(lotSumOur(lotsOf(r.id), 'Au'))}</span>` : fmtKg(lotSumOur(lotsOf(r.id), 'Au')), total: sumCol(r => lotSumOur(lotsOf(r.id), 'Au')) },
-    { key: 'ag', label: 'Ag (наша)', num: true, sortVal: r => lotSumOur(lotsOf(r.id), 'Ag'), render: r => isPlanShip(r) ? `<span class="muted" title="примерно: спецификации ещё нет">~${fmtKg(lotSumOur(lotsOf(r.id), 'Ag'))}</span>` : fmtKg(lotSumOur(lotsOf(r.id), 'Ag')), total: sumCol(r => lotSumOur(lotsOf(r.id), 'Ag')) },
+    { key: 'lots', label: 'Партий', num: true, sortVal: r => countLots(r).length, render: r => countLots(r).length, total: rows => sum(rows, r => countLots(r).length) },
+    { key: 'lig', label: 'Лигатурная масса', num: true, sortVal: r => sum(countLots(r), l => l.ligMass), render: r => fmtKg(ligOf(countLots(r))), total: sumCol(r => sum(countLots(r), l => l.ligMass || 0)) },
+    { key: 'au', label: 'Au (наша)', num: true, sortVal: r => lotSumOur(countLots(r), 'Au'), render: r => isPlanShip(r) ? `<span class="muted" title="по плану: спецификации ещё нет">~${fmtKg(lotSumOur(countLots(r), 'Au'))}</span>` : fmtKg(lotSumOur(countLots(r), 'Au')), total: sumCol(r => lotSumOur(countLots(r), 'Au')) },
+    { key: 'ag', label: 'Ag (наша)', num: true, sortVal: r => lotSumOur(countLots(r), 'Ag'), render: r => isPlanShip(r) ? `<span class="muted" title="по плану: спецификации ещё нет">~${fmtKg(lotSumOur(countLots(r), 'Ag'))}</span>` : fmtKg(lotSumOur(countLots(r), 'Ag')), total: sumCol(r => lotSumOur(countLots(r), 'Ag')) },
     { key: 'sent', label: 'Отправка', render: r => r.status === 'Планируется' ? `<span class="muted">план ${fmtD(r.sentPlan)}</span>` : fmtD(r.sentFact), sortVal: r => r.sentFact, cls: 'nowrap' },
     { key: 'arr', label: 'Прибытие', render: r => r.arrFact ? fmtD(r.arrFact) : `<span class="muted">план ${fmtD(r.arrPlan)}</span>`, sortVal: r => r.arrFact || r.arrPlan, cls: 'nowrap' },
     { key: 'accept', label: 'Приёмка', render: r => r.acceptFact ? fmtD(r.acceptFact) : r.acceptPlan ? `<span class="muted">план ${fmtD(r.acceptPlan)}</span>` : '—', sortVal: r => r.acceptFact || r.acceptPlan || '', cls: 'nowrap' },
@@ -2913,9 +2996,9 @@ function viewShipments() {
     id: 'ships', title: 'Отгрузки МПФ', titleExtra: stage('mvp1'), subtitle: 'Отправка сырья с площадки к переработчику. Внутри — партии с химией и начислениями; по ещё не принятым отгрузкам начисления считаются прогнозом.',
     actions: `<button class="btn primary" data-act="newShipment">+ Создать отгрузку</button>`,
     rows, search: r => [r.id, shipOwnerNames(r), procName(r.procId), locName(r.fromLocId)].join(' '),
-    filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'kind', label: 'Спецификация', options: [{ value: 'fact', label: 'есть' }, { value: 'plan', label: 'ещё нет' }], get: r => noSpecShip(r) ? 'plan' : 'fact' }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => shipAssetsAll(r) }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => r.procId }, { key: 'product', label: 'Вид сырья', options: rawTypes().map(p => ({ value: p.id, label: p.name })), get: r => r.productId }],
+    filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'kind', label: 'Спецификация', options: [{ value: 'fact', label: 'есть' }, { value: 'plan', label: 'ещё нет (плановые)' }], get: r => noSpecShip(r) ? 'plan' : 'fact' }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => shipAssetsAll(r) }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => r.procId }, { key: 'product', label: 'Вид сырья', options: rawTypes().map(p => ({ value: p.id, label: p.name })), get: r => r.productId }],
     cols: shipmentCols(), rowHref: r => H.shipment(r.id), totals: true, defaultSort: { key: 'sent', dir: 'desc' },
-    kanban: { statuses: ['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки'], status: r => r.status, card: r => `<div class="kt"><span>${esc(r.id)}</span><span class="muted">${r.status === 'Планируется' ? 'план ' : ''}${fmtD(r.sentFact)}</span></div><div class="km">${esc(assetName(r.assetId))} → ${esc(procName(r.procId))}<br>${lotsOf(r.id).length} парт., Au ${fmtKg(lotSumOur(lotsOf(r.id), 'Au'))}, Ag ${fmtKg(lotSumOur(lotsOf(r.id), 'Ag'))}</div>` },
+    kanban: { statuses: ['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки'], status: r => r.status, card: r => `<div class="kt"><span>${esc(r.id)}</span><span class="muted">${r.status === 'Планируется' ? 'план ' : ''}${fmtD(r.sentFact)}</span></div><div class="km">${r.status === 'Планируется' && noSpecShip(r) ? '<span class="badge plan">Плановая</span> ' : ''}${esc(assetName(r.assetId))} → ${esc(procName(r.procId))}<br>${countLots(r).length} парт., Au ${fmtKg(lotSumOur(countLots(r), 'Au'))}, Ag ${fmtKg(lotSumOur(countLots(r), 'Ag'))}</div>` },
   });
 }
 function lotCols(opts = {}) {
@@ -2923,18 +3006,18 @@ function lotCols(opts = {}) {
     { key: 'id', label: 'Партия', render: r => `<b>${esc(r.id)}</b>${r.arbitrationRequired && !r.finalConfirmed ? ' <span class="badge amber" title="Требуется арбитраж">арб.</span>' : ''}`, cls: 'nowrap' },
     { key: 'status', label: 'Статус', render: r => badge(r.status), sortVal: r => r.status },
     ...(opts.withShipment ? [{ key: 'proc', label: 'Переработчик', val: r => procShort(shipment(r.shipmentId).procId), cls: 'nowrap' }] : []),
-    { key: 'spec', label: 'Спецификация', render: r => `<span title="${esc(r.specOur || '')}">${r.noSpec ? '<span class="muted">ещё нет</span>' : esc(r.specNo || '—')}</span>${(r.shareAu != null && r.shareAu !== 100) || (r.shareAg != null && r.shareAg !== 100) ? ` <span class="muted small" title="доля собственника в спецификации">Au ${r2(r.shareAu)} % · Ag ${r2(r.shareAg)} %</span>` : ''}`, sortVal: r => r.specNo || '', cls: 'nowrap' },
+    { key: 'spec', label: 'Спецификация', render: r => `<span title="${esc(r.specOur || '')}">${r.noSpec ? '<span class="badge amber small" title="спецификации ещё нет">по плану</span>' : esc(r.specNo || '—')}</span>${(r.shareAu != null && r.shareAu !== 100) || (r.shareAg != null && r.shareAg !== 100) ? ` <span class="muted small" title="доля собственника в спецификации">Au ${r2(r.shareAu)} % · Ag ${r2(r.shareAg)} %</span>` : ''}`, sortVal: r => r.specNo || '', cls: 'nowrap' },
     { key: 'asset', label: 'Собственник', render: r => esc(assetName(r.assetId)) + (asset(r.assetId) && asset(r.assetId).external ? ' <span class="badge amber small">внешний</span>' : ''), sortVal: r => assetName(r.assetId), cls: 'nowrap' },
     ...(opts.withOrigin ? [{ key: 'origin', label: 'Происхождение', render: r => originCell(r.assetId, r.sourceId), sortVal: r => originName(r.sourceId), cls: 'nowrap' }] : []),
-    { key: 'lig', label: 'Лиг. масса', num: true, sortVal: r => r.ligMass, render: r => fmtKg(r.ligMass), total: sumCol(r => r.ligMass) },
+    { key: 'lig', label: 'Лиг. масса', num: true, sortVal: r => r.ligMass, render: r => fmtKg(r.ligMass), total: sumCol(r => lotCounts(r) ? r.ligMass || 0 : 0) },
     { key: 'auc', label: 'Au, %', num: true, sortVal: r => r.Au_conc_our, render: r => fmtPct(r.Au_conc_our) },
-    { key: 'aum', label: 'Au наша', num: true, sortVal: r => r.Au_mass_our, render: r => fmtKg(r.Au_mass_our), total: sumCol(r => r.Au_mass_our) },
+    { key: 'aum', label: 'Au наша', num: true, sortVal: r => r.Au_mass_our, render: r => (r.noSpec ? '<span class="muted">~</span>' : '') + fmtKg(r.Au_mass_our), total: sumCol(r => lotCounts(r) ? r.Au_mass_our || 0 : 0) },
     { key: 'agc', label: 'Ag, %', num: true, sortVal: r => r.Ag_conc_our, render: r => fmtPct(r.Ag_conc_our) },
-    { key: 'agm', label: 'Ag наша', num: true, sortVal: r => r.Ag_mass_our, render: r => fmtKg(r.Ag_mass_our), total: sumCol(r => r.Ag_mass_our) },
-    { key: 'aup', label: 'Au план. выход', num: true, sortVal: r => r.Au_yield_plan, render: r => fmtKg(r.Au_yield_plan), total: sumCol(r => r.Au_yield_plan || 0) },
-    { key: 'agp', label: 'Ag план. выход', num: true, sortVal: r => r.Ag_yield_plan, render: r => fmtKg(r.Ag_yield_plan), total: sumCol(r => r.Ag_yield_plan || 0) },
-    { key: 'auf', label: 'Au итог. выход', num: true, sortVal: r => r.Au_yield_final, render: r => r.finalConfirmed ? fmtKg(r.Au_yield_final) : '<span class="muted">—</span>', total: sumCol(r => r.Au_yield_final || 0) },
-    { key: 'agf', label: 'Ag итог. выход', num: true, sortVal: r => r.Ag_yield_final, render: r => r.finalConfirmed ? fmtKg(r.Ag_yield_final) : '<span class="muted">—</span>', total: sumCol(r => r.Ag_yield_final || 0) },
+    { key: 'agm', label: 'Ag наша', num: true, sortVal: r => r.Ag_mass_our, render: r => (r.noSpec ? '<span class="muted">~</span>' : '') + fmtKg(r.Ag_mass_our), total: sumCol(r => lotCounts(r) ? r.Ag_mass_our || 0 : 0) },
+    { key: 'aup', label: 'Au план. выход', num: true, sortVal: r => r.Au_yield_plan, render: r => (r.noSpec && r.Au_yield_plan ? '<span class="muted">~</span>' : '') + fmtKg(r.Au_yield_plan), total: sumCol(r => lotCounts(r) ? r.Au_yield_plan || 0 : 0) },
+    { key: 'agp', label: 'Ag план. выход', num: true, sortVal: r => r.Ag_yield_plan, render: r => (r.noSpec && r.Ag_yield_plan ? '<span class="muted">~</span>' : '') + fmtKg(r.Ag_yield_plan), total: sumCol(r => lotCounts(r) ? r.Ag_yield_plan || 0 : 0) },
+    { key: 'auf', label: 'Au итог. выход', num: true, sortVal: r => r.Au_yield_final, render: r => r.finalConfirmed ? fmtKg(r.Au_yield_final) : '<span class="muted">—</span>', total: sumCol(r => lotCounts(r) ? r.Au_yield_final || 0 : 0) },
+    { key: 'agf', label: 'Ag итог. выход', num: true, sortVal: r => r.Ag_yield_final, render: r => r.finalConfirmed ? fmtKg(r.Ag_yield_final) : '<span class="muted">—</span>', total: sumCol(r => lotCounts(r) ? r.Ag_yield_final || 0 : 0) },
     { key: 'conf', label: 'Итог. подтв.', render: r => r.finalConfirmed ? `<span class="chk">✓ ${sourceName(r.finalSource)}</span>` : '<span class="muted">нет</span>', sortVal: r => r.finalConfirmed ? 1 : 0 },
   ];
 }
@@ -2997,8 +3080,8 @@ function viewShipment(id) {
   const planShip = isPlanShip(sh), open = ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status);   // v1.9.7
   const actions = `<button class="btn" data-act="editShipment" ${sh.status === 'Отмена отправки' ? 'disabled' : ''}>Редактировать</button>` + actionsMenu([
     { hd: 'Переработка' },
-    { label: 'ХЧ без спецификации', act: 'editEstimate', tag: stage('mvp1'), disabled: sh.status !== 'Планируется' },
-    { label: 'Отметить отправку', act: 'dispatch', tag: stage('mvp1'), disabled: sh.status !== 'Планируется' || planShip, title: planShip ? 'Сначала добавьте спецификацию' : sh.status === 'Планируется' ? '' : 'Только для отгрузки в статусе «Планируется»' },
+    { label: planShip ? 'Изменить план' : 'Внести партии по плану', act: 'editEstimate', tag: stage('mvp1'), disabled: sh.status !== 'Планируется' },
+    { label: 'Отметить отправку', act: 'dispatch', tag: stage('mvp1'), disabled: sh.status !== 'Планируется' || !shipHasSpec(sh), title: sh.status !== 'Планируется' ? 'Только для отгрузки в статусе «Планируется»' : planShip ? 'Сначала добавьте спецификацию на плановые партии или уберите их' : !shipHasSpec(sh) ? 'Сначала добавьте спецификацию' : '' },
     { label: 'Отметить прибытие', act: 'arrive', tag: stage('mvp1'), disabled: sh.status !== 'Отправлена' },
     { label: 'Принята в переработку', act: 'accept', tag: stage('mvp2', 'А5'), disabled: sh.status !== 'Прибыла', title: sh.status === 'Отправлена' ? 'Сначала отметьте прибытие' : '' },
     { label: 'Отменить отправку', act: 'cancelShip', tag: stage('mvp2', 'А10'), disabled: !canCancel, title: canCancel ? '' : 'Недоступно: есть исполненные начисления или отгрузка завершена' },
@@ -3010,48 +3093,49 @@ function viewShipment(id) {
     { label: 'Удалить отгрузку', act: 'deleteShipment', disabled: !isAdmin() || sh.status !== 'Отмена отправки', title: 'Только отменённую, только администратор (3.3.7)' },
   ]);
   let body = '';
-  const nextStep = sh.status === 'Планируется' ? `<div class="note info small"><b>${planShip ? 'Спецификации ещё нет.' : 'Следующий шаг:'}</b> ${planShip ? 'Когда появится — «Добавить спецификацию». Затем, ' : lots.length ? '' : 'добавьте партии по спецификации, затем '}когда сырьё уедет — «Сценарии → Отметить отправку» (план ${fmtD(sh.sentPlan)}${sh.sentPlan < DB.today ? ', <span class="neg">срок прошёл</span>' : ''}). Не поедет — «Отменить отправку».</div>` : sh.status === 'Отправлена' ? `<div class="note info small"><b>Следующий шаг:</b> по прибытии на площадку переработчика — «Сценарии → Отметить прибытие»${sh.arrPlan ? ' (план ' + fmtD(sh.arrPlan) + ')' : ''}.</div>` : sh.status === 'Прибыла' ? `<div class="note info small"><b>Следующий шаг:</b> когда завод примет сырьё в переработку — «Сценарии → Принята в переработку»${sh.acceptPlan ? ' (план ' + fmtD(sh.acceptPlan) + ')' : ''}: зафиксируется договор и создадутся плановые начисления.</div>` : '';
+  const nextStep = sh.status === 'Планируется' ? `<div class="note info small"><b>${planShip ? 'Плановая отгрузка: спецификации ещё нет.' : 'Следующий шаг:'}</b> ${planShip ? 'Когда появится — «Добавить спецификацию»: она заменит плановые массы фактическими. Затем, ' : lots.length ? '' : 'добавьте спецификацию, а если её ещё нет — внесите партии по плану. Затем, '}когда сырьё уедет — «Сценарии → Отметить отправку» (план ${fmtD(sh.sentPlan)}${sh.sentPlan < DB.today ? ', <span class="neg">срок прошёл</span>' : ''}). Не поедет — «Отменить отправку».</div>` : sh.status === 'Отправлена' ? `<div class="note info small"><b>Следующий шаг:</b> по прибытии на площадку переработчика — «Сценарии → Отметить прибытие»${sh.arrPlan ? ' (план ' + fmtD(sh.arrPlan) + ')' : ''}.</div>` : sh.status === 'Прибыла' ? `<div class="note info small"><b>Следующий шаг:</b> когда завод примет сырьё в переработку — «Сценарии → Принята в переработку»${sh.acceptPlan ? ' (план ' + fmtD(sh.acceptPlan) + ')' : ''}: зафиксируется договор и создадутся плановые начисления.</div>` : '';
   if (t.cur === 'main') body = nextStep + `<div class="panel"><div class="pt"><h2>Основные поля</h2></div>${fields([
     { l: planShip ? 'Собственники' : 'Собственники партий', v: shipOwners(sh).length ? shipOwners(sh).map(a => esc(assetName(a)) + (asset(a).external ? ' <span class="badge amber small">внешний</span>' : '')).join(', ') : '<span class="muted">партий ещё нет — собственник задаётся в партии</span>' }, { l: 'Группа собственников', v: esc(group(sh.groupId).name) }, { l: 'Откуда', v: esc(locName(sh.fromLocId)) + (locById(sh.fromLocId).type === 'processor' ? ' <span class="muted small">локация промежуточного переработчика</span>' : ' <span class="muted small">площадка собственника</span>') },
     { l: 'Схема переработки', v: `<span class="badge ${({ direct: 'green', stage1: 'violet', stage2: 'violet' })[shipmentStage(sh).code]}">${esc(shipmentStage(sh).short)}</span> ${esc(shipmentStage(sh).label)}`, span: 3 },
     { l: 'Переработчик', v: esc(procName(sh.procId)) + ` <span class="muted">(${isRefinery(sh.procId) ? 'аффинажный завод' : 'промежуточный переработчик'})</span>` }, { l: 'Вид сырья', v: esc(productType(sh.productId).name) }, { l: 'Тип выходной продукции', v: esc(productType(sh.outputProductId).name) },
     { l: 'Перевозчик', v: esc(carrier(sh.carrierId).name) + (carrier(sh.carrierId).kind === 'regular' ? ' <span class="muted small">обычный перевозчик</span>' : ' <span class="muted small">спецперевозчик</span>') }, { l: 'Ответственный', v: esc(user(sh.managerId || 'U1').name) }, { l: 'Документы', v: (sh.docs || []).length ? sh.docs.map(x => `<span class="att-file" title="вложение (имитация)">${ICON_CLIP}${esc(x)}</span>`).join(' &nbsp; ') : null },
-    { l: 'Спецификация', v: planShip || !lots.some(l => l.status !== 'Отмена отправки') ? '<b>ещё нет</b>' : 'есть' }, { l: 'Срок приёмки', v: `${shipLag(sh)} дн. от прибытия` + (open && !sh.acceptPlan && expectedAccept(sh) ? ` <span class="muted small">· приёмка ожидается ${fmtD(expectedAccept(sh))}</span>` : '') },
+    { l: 'Спецификация', v: !lots.some(l => l.status !== 'Отмена отправки' && !l.noSpec) ? '<b>ещё нет</b>' : planShip ? '<b>не на все партии</b>' : 'есть' }, { l: 'Срок приёмки', v: `${shipLag(sh)} дн. от прибытия` + (open && !sh.acceptPlan && expectedAccept(sh) ? ` <span class="muted small">· приёмка ожидается ${fmtD(expectedAccept(sh))}</span>` : '') },
     { l: 'Дата отправки: план / факт', v: sh.status === 'Планируется' ? `${fmtD(sh.sentPlan)} / <span class="muted">факт откроется при отправке</span>` : `${fmtD(sh.sentPlan)} / <b>${fmtD(sh.sentFact)}</b>` }, { l: 'Дата прибытия: план / факт', v: `${fmtD(sh.arrPlan)} / <b>${fmtD(sh.arrFact)}</b>` }, { l: 'Дата приёмки в переработку: план / факт', v: `${fmtD(sh.acceptPlan)} / <b>${fmtD(sh.acceptFact)}</b>` + (sh.arrFact && sh.acceptFact && daysBetween(sh.arrFact, sh.acceptFact) > shipLag(sh) ? ` <span class="warn small">принята через ${daysBetween(sh.arrFact, sh.acceptFact)} дн. после прибытия (срок был ${shipLag(sh)})</span>` : '') },
     { l: 'Завершение переработки: план / факт', v: `${fmtD(sh.endPlan)} / <b>${fmtD(sh.endFact)}</b>` }, { l: 'Договоры переработки (фиксируются при приёмке, по собственнику каждой партии)', v: (() => { const cs = [...new Set(lots.map(l => l.procContractId).filter(Boolean))].map(procContract).filter(Boolean); return cs.length ? cs.map(c => refLink('procContract', c.id, pcNo(c))).join('; ') : '<span class="muted">определяются при приёмке</span>'; })() }, { l: 'Статус', v: badge(sh.status) }, sh.comment ? { l: 'Комментарий', v: esc(sh.comment), span: 3 } : null, sh.cancelReason ? { l: 'Причина отмены', v: esc(sh.cancelReason), span: 3 } : null,
   ])}</div>
   ${chainPanel(sh)}
-  ${specsPanel(sh, lots)}<div class="panel"><div class="pt"><h2>Партии отгрузки</h2><span class="spacer"></span>${sh.status === 'Планируется' ? '<button class="btn sm" data-act="editEstimate">ХЧ без спецификации</button> ' : ''}${canAddLot ? '<button class="btn primary sm" data-act="addSpec">+ Добавить спецификацию</button>' : ''}</div>${lots.length ? table({ id: 'shlots', cols: lotCols({ withOrigin: true }), rows: lots, rowHref: r => H.lot(r.id), totals: true, compact: true }) : lotsEmpty(sh)}</div>${accs.length ? '' : forecastPanel(fc, sh, true)}`;
-  if (t.cur === 'lots') body = `<div class="panel"><div class="pt"><h2>Партии</h2><span class="spacer"></span>${sh.status === 'Планируется' ? '<button class="btn sm" data-act="editEstimate">ХЧ без спецификации</button> ' : ''}${canAddLot ? '<button class="btn primary sm" data-act="addSpec">+ Добавить спецификацию</button>' : ''}</div>${lots.length ? table({ id: 'shlots2', cols: lotCols({ withOrigin: true }), rows: lots, rowHref: r => H.lot(r.id), totals: true }) : lotsEmpty(sh)}</div>`;
+  ${specsPanel(sh, lots)}<div class="panel"><div class="pt"><h2>Партии отгрузки</h2><span class="spacer"></span>${lotsHead(sh)}</div>${lots.length ? table({ id: 'shlots', cols: lotCols({ withOrigin: true }), rows: lots, rowHref: r => H.lot(r.id), totals: true, compact: true }) + lotsFoot(sh) : lotsEmpty(sh)}</div>${accs.length ? '' : forecastPanel(fc, sh, true)}`;
+  if (t.cur === 'lots') body = `<div class="panel"><div class="pt"><h2>Партии</h2><span class="spacer"></span>${lotsHead(sh)}</div>${lots.length ? table({ id: 'shlots2', cols: lotCols({ withOrigin: true }), rows: lots, rowHref: r => H.lot(r.id), totals: true }) + lotsFoot(sh) : lotsEmpty(sh)}</div>`;
   if (t.cur === 'accr') body = accs.length ? `<div class="panel"><div class="pt"><h2>Начисления по всем партиям</h2></div>${table({ id: 'shaccr', cols: accrualCols({ withLot: true, withAsset: true, withOrigin: true }), rows: accs, rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER })}</div>` : forecastPanel(fc, sh);
   if (t.cur === 'hist') body = eventsPanel('shipment', id);
-  return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + esc(id), title: 'Отгрузка ' + esc(id), titleExtra: badge(sh.status) + (planShip && sh.status === 'Планируется' ? ' <span class="badge grey">без спецификации</span>' : ''), subtitle: `${esc(locName(sh.fromLocId))} → ${esc(procName(sh.procId))} · ${esc(productType(sh.productId).name)} · собственники: ${esc(shipOwnerNames(sh))} · ${sh.status === 'Планируется' ? 'план отправки ' + fmtD(sh.sentPlan) : 'отправлена ' + fmtD(sh.sentFact)}`, actions })}
-  <div class="inline-kpi"><div>Партий<b>${lots.length}</b></div><div>Лигатурная масса<b>${fmtKg(ligOf(lots))}</b></div><div>Au по нашей химии<b>${fmtKg(lotSumOur(lots, 'Au'))}</b></div><div>Ag по нашей химии<b>${fmtKg(lotSumOur(lots, 'Ag'))}</b></div><div>Начислено факт<b>Au ${fmtKg(sum(accs.filter(a => a.metal === 'Au' && a.status === 'Исполнено'), a => a.factMass))} · Ag ${fmtKg(sum(accs.filter(a => a.metal === 'Ag' && a.status === 'Исполнено'), a => a.factMass))}</b></div></div>
+  return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + esc(id), title: 'Отгрузка ' + esc(id), titleExtra: shipBadge(sh), subtitle: `${esc(locName(sh.fromLocId))} → ${esc(procName(sh.procId))} · ${esc(productType(sh.productId).name)} · собственники: ${esc(shipOwnerNames(sh))} · ${sh.status === 'Планируется' ? 'план отправки ' + fmtD(sh.sentPlan) : 'отправлена ' + fmtD(sh.sentFact)}`, actions })}
+  <div class="inline-kpi"><div>Партий<b>${countLots(sh).length}</b></div><div>Лигатурная масса<b>${fmtKg(ligOf(countLots(sh)))}</b></div><div>${planShip ? 'Au по плану' : 'Au по нашей химии'}<b>${planShip ? '~' : ''}${fmtKg(lotSumOur(countLots(sh), 'Au'))}</b></div><div>${planShip ? 'Ag по плану' : 'Ag по нашей химии'}<b>${planShip ? '~' : ''}${fmtKg(lotSumOur(countLots(sh), 'Ag'))}</b></div><div>Начислено факт<b>Au ${fmtKg(sum(accs.filter(a => a.metal === 'Au' && a.status === 'Исполнено'), a => a.factMass))} · Ag ${fmtKg(sum(accs.filter(a => a.metal === 'Ag' && a.status === 'Исполнено'), a => a.factMass))}</b></div></div>
   ${t.html}${body}`;
 }
 
 /* ---------- формы отгрузки ---------- */
 /* Строки «без спецификации»: собственник, происхождение, примерные граммы Au и Ag, лигатура (необязательно). Каждая строка — партия с признаком noSpec. Один блок для формы создания и для «ХЧ без спецификации» */
-function estimateEditor(initial) {
+function estimateEditor(initial, noHead) {
   const assets = ownerAssets().filter(a => canSee(a.groupId));
   const optA = assets.map(a => `<option value="${a.id}">${esc(a.name + (a.external ? ' — внешний' : ''))}</option>`).join('');
   let seq = 0;
-  const inp = (nm, i, val) => `<input type="text" inputmode="decimal" class="numfmt" name="${nm}_${i}" placeholder="г" value="${val ? esc(fmtIn(val)) : ''}">`;
-  const rowHtml = r => { const i = ++seq; return `<tr class="est-row" data-row="${i}"><td><select name="ea_${i}" data-v="${r && r.assetId ? esc(r.assetId) : ''}"><option value="">—</option>${optA}</select><div class="small" data-ec="${i}" style="white-space:normal"></div></td><td><select name="esrc_${i}" id="f_esrc_${i}" data-v="${r && r.sourceId ? esc(r.sourceId) : ''}"><option value="">—</option></select></td><td class="num">${inp('eau', i, r && r.Au)}</td><td class="num">${inp('eag', i, r && r.Ag)}</td><td class="num">${inp('elig', i, r && r.lig)}</td><td class="num"><button type="button" class="btn sm icon" data-erm="${i}" title="Убрать строку">×</button></td></tr>`; };
-  const html = `<div id="estBlock"><div class="sect" style="margin-bottom:8px">ХЧ металла, примерно</div><table class="tbl compact spec-rows" id="estRows" style="table-layout:fixed"><thead><tr><th style="width:auto">Собственник</th><th style="width:22%">Происхождение</th><th class="num" style="width:16%">Au, г</th><th class="num" style="width:16%">Ag, г</th><th class="num" style="width:17%">Лигатура, г</th><th style="width:44px"></th></tr></thead><tbody>${(initial && initial.length ? initial : [null]).map(rowHtml).join('')}</tbody></table><div style="margin-top:6px"><button type="button" class="btn sm" id="estAdd">+ Добавить строку</button> <span class="muted small">лигатура — необязательно</span></div></div>`;
-  const read = form => [...form.querySelectorAll('tr.est-row')].map(tr => { const i = tr.dataset.row; const E = nm => form.elements[nm]; return { i, assetId: E('ea_' + i).value, sourceId: E('esrc_' + i).value || null, Au: parseIn(E('eau_' + i).value), Ag: parseIn(E('eag_' + i).value), lig: parseIn(E('elig_' + i).value) }; });
+  const inp = (nm, i, val) => `<input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="${nm}_${i}" placeholder="г" value="${val ? esc(fmtIn(val)) : ''}">`;
+  const rowHtml = r => { const i = ++seq; return `<tr class="est-row" data-row="${i}"${r && r.lotId ? ` data-lot="${esc(r.lotId)}"` : ''}><td><select name="ea_${i}" data-v="${r && r.assetId ? esc(r.assetId) : ''}"><option value="">—</option>${optA}</select><div class="small" data-ec="${i}" style="white-space:normal"></div></td><td><select name="esrc_${i}" id="f_esrc_${i}" data-v="${r && r.sourceId ? esc(r.sourceId) : ''}"><option value="">—</option></select></td><td class="num">${inp('eau', i, r && r.Au)}</td><td class="num">${inp('eag', i, r && r.Ag)}</td><td class="num">${inp('elig', i, r && r.lig)}</td><td class="num calc" data-epa="${i}"></td><td class="num calc" data-epg="${i}"></td><td class="num"><button type="button" class="btn sm icon" data-erm="${i}" title="Убрать строку">×</button></td></tr>`; };
+  const html = `<div id="estBlock">${noHead ? '' : '<div class="sect" style="margin-bottom:8px">Партии по плану отгрузок</div>'}<table class="tbl compact spec-rows" id="estRows" style="table-layout:fixed"><thead><tr><th style="width:auto">Собственник</th><th style="width:19%">Происхождение</th><th class="num" style="width:13%">Au, г</th><th class="num" style="width:13%">Ag, г</th><th class="num" style="width:14%">Лигатура, г</th><th class="num" style="width:8%">Au, %</th><th class="num" style="width:8%">Ag, %</th><th style="width:40px"></th></tr></thead><tbody>${(initial && initial.length ? initial : [null]).map(rowHtml).join('')}</tbody></table><div style="margin-top:6px"><button type="button" class="btn sm" id="estAdd">+ Добавить партию</button> <span class="muted small">каждая строка — отдельная партия; содержание считается само</span></div></div>`;
+  const read = form => [...form.querySelectorAll('tr.est-row')].map(tr => { const i = tr.dataset.row; const E = nm => form.elements[nm]; return { i, lotId: tr.dataset.lot || null, assetId: E('ea_' + i).value, sourceId: E('esrc_' + i).value || null, Au: parseIn(E('eau_' + i).value), Ag: parseIn(E('eag_' + i).value), lig: parseIn(E('elig_' + i).value) }; });
   const wire = form => {
     if (form.dataset.estWired) return; form.dataset.estWired = '1';
     form.querySelectorAll('tr.est-row').forEach(tr => { const i = tr.dataset.row, a = form.elements['ea_' + i], s = form.elements['esrc_' + i]; if (a.dataset.v) { a.value = a.dataset.v; syncSourceOptions(form, a.value, 'esrc_' + i); if (s.dataset.v) s.value = s.dataset.v; s.dataset.owner = a.value; } });
     form.querySelector('#estAdd').onclick = () => { form.querySelector('#estRows tbody').insertAdjacentHTML('beforeend', rowHtml(null)); form.dispatchEvent(new Event('input')); };
-    form.addEventListener('click', e => { const b = e.target.closest('[data-erm]'); if (!b) return; const tr = form.querySelector(`tr.est-row[data-row="${b.dataset.erm}"]`); if (form.querySelectorAll('tr.est-row').length > 1) tr.remove(); else tr.querySelectorAll('select, input').forEach(el => { el.value = ''; });   // последняя строка не убирается, а очищается
+    form.addEventListener('click', e => { const b = e.target.closest('[data-erm]'); if (!b) return; const tr = form.querySelector(`tr.est-row[data-row="${b.dataset.erm}"]`); if (form.querySelectorAll('tr.est-row').length > 1) tr.remove(); else { tr.querySelectorAll('select, input').forEach(el => { el.value = ''; }); delete tr.dataset.lot; }   // последняя строка не убирается, а очищается
       form.dispatchEvent(new Event('input')); });
     form.addEventListener('change', e => { if (/^ea_/.test(e.target.name || '')) form.dataset.estTouched = '1'; }, true);
   };
-  /* под строкой — только то, что мешает: нет договора. Итог к выходу нужен, лишь когда в договоре задано извлечение (adj) */
+  /* под строкой — только то, что мешает: нет договора. Содержание — расчётное. Итог к выходу нужен, лишь когда в договоре задано извлечение (adj) */
   const refresh = (form, procId, productId, dateIso) => {
     let hAu = 0, hAg = 0, adj = false;
     read(form).forEach(r => { syncSourceOptions(form, r.assetId || '', 'esrc_' + r.i); { const s = form.elements['esrc_' + r.i]; if (s && (s.dataset.owner || '') !== (r.assetId || '')) { if (r.assetId) s.value = r.assetId; s.dataset.owner = r.assetId || ''; } }   // сменили собственника — происхождение снова «собственный»
+      const pa = form.querySelector(`[data-epa="${r.i}"]`), pg = form.querySelector(`[data-epg="${r.i}"]`), pct = x => r.lig > 0 && x != null ? fmtPct(r2(x / r.lig * 100)) : '—'; if (pa) pa.textContent = pct(r.Au); if (pg) pg.textContent = pct(r.Ag);
       const box = form.querySelector(`[data-ec="${r.i}"]`); if (!box) return; box.innerHTML = '';
       if (!r.assetId) return;
       if (!hasAnyProcContract(r.assetId, procId)) { box.innerHTML = `<span class="neg">нет договора с переработчиком «${esc(procName(procId))}» — сохранить нельзя</span>`; return; }
@@ -3062,13 +3146,19 @@ function estimateEditor(initial) {
   };
   return { html, read, wire, refresh };
 }
-function formEstimate(sh) {   // «ХЧ без спецификации»: строки = партии без спецификации
-  if (sh.status !== 'Планируется') return toast('ХЧ без спецификации вносится, пока отгрузка в статусе «Планируется».', 'warn', 6000);
-  const est = estimateEditor(draftLotsOf(sh).map(l => ({ assetId: l.assetId, sourceId: l.sourceId, Au: l.Au_mass_our, Ag: l.Ag_mass_our, lig: l.ligMass })));
-  openForm({ title: `ХЧ без спецификации · ${sh.id}`, tag: stage('mvp1'), wide: true,
+function formEstimate(sh) {   // «Партии по плану»: строки = плановые партии отгрузки
+  if (sh.status !== 'Планируется') return toast('План правится, пока отгрузка в статусе «Планируется».', 'warn', 6000);
+  const est = estimateEditor(draftLotsOf(sh).map(l => ({ lotId: l.id, assetId: l.assetId, sourceId: l.sourceId, Au: l.Au_mass_our, Ag: l.Ag_mass_our, lig: l.ligMass })), true);   // заголовок блока не нужен: он в названии формы
+  openForm({ title: `Партии по плану · ${sh.id}`, tag: stage('mvp1'), wide: true,
     fields: [{ type: 'html', html: est.html }],
     live: (v, form) => { est.wire(form); const out = est.refresh(form, sh.procId, sh.productId, expectedAccept(sh)); const lb = form.querySelector('#liveBox'); if (lb) lb.style.display = out.adj ? '' : 'none'; return out.adj ? `<div class="lr"><span>К выходу с учётом извлечения из договора</span><b>Au ${fmtKg(out.Au)} · Ag ${fmtKg(out.Ag)}</b></div>` : ''; },
-    submit: (v, form) => { setDraftLots(sh, est.read(form)); toast('Сохранено', 'ok'); } });
+    submit: (v, form) => { setDraftLots(sh, est.read(form), true); toast('План сохранён', 'ok'); } });
+}
+function checkPlanRoute(v) {   // те же проверки маршрута, что при создании отгрузки
+  const fr = locById(v.fromLocId);
+  if (fr.type === 'processor' && v.productId !== processor(fr.ownerProc).outputProductId) throw new Error(`С локации ${fr.name} отгружается ${productType(processor(fr.ownerProc).outputProductId).name} (выходной продукт переработчика), а не ${productType(v.productId).name}.`);
+  if (fr.type === 'processor' && fr.ownerProc === v.procId) throw new Error('Переработчик и локация отправки совпадают.');
+  if (carrier(v.carrierId).kind === 'regular' && v.productId !== 'PT-CONC') throw new Error('Доре и цементат перевозит только спецперевозчик; обычным транспортом можно везти только концентрат.');
 }
 function formNewShipment() {
   const u = user(DB.currentUserId);
@@ -3082,7 +3172,7 @@ function formNewShipment() {
       { name: 'carrierId', label: 'Перевозчик', type: 'select', options: DB.carriers.map(c => ({ value: c.id, label: c.name + (c.kind === 'regular' ? ' (обычный, только концентрат)' : ' (спецперевозчик)') })), required: true },
       { name: 'sentPlan', label: 'Плановая дата отправки', type: 'date', value: DB.today, required: true },
       { name: 'acceptLagDays', label: 'Срок приёмки, дней от прибытия', type: 'number', step: '1', min: 0, max: 60, value: ACCEPT_LAG_DEFAULT, required: true },
-      { name: 'noSpec', label: 'Спецификация', type: 'multi', options: [{ value: '1', label: 'Спецификации ещё нет' }], value: [] },   // нет спецификации — ХЧ вносится сразу, без формы спецификации
+      { name: 'noSpec', label: 'Спецификация', type: 'multi', options: [{ value: '1', label: 'Плановая отгрузка: спецификации ещё нет' }], value: [] },   // нет спецификации — ХЧ вносится сразу, без формы спецификации
       { type: 'html', html: est.html },
     ],
     live: (v, form) => {
@@ -3111,10 +3201,10 @@ function formNewShipment() {
       { const fr = locById(v.fromLocId); if (fr.type === 'processor' && v.productId !== processor(fr.ownerProc).outputProductId) throw new Error(`С локации ${fr.name} отгружается ${productType(processor(fr.ownerProc).outputProductId).name} (выходной продукт переработчика), а не ${productType(v.productId).name}.`); if (fr.type === 'processor' && fr.ownerProc === v.procId) throw new Error('Переработчик и локация отправки совпадают.'); }
       if (carrier(v.carrierId).kind === 'regular' && v.productId !== 'PT-CONC') throw new Error('Доре и цементат перевозит только спецперевозчик; обычным транспортом можно везти только концентрат.');
       if (v.acceptLagDays == null || v.acceptLagDays < 0 || v.acceptLagDays > 60 || Math.round(v.acceptLagDays) !== v.acceptLagDays) throw new Error('Срок приёмки — целое число дней от 0 до 60.');
-      const rows = plan ? checkDraftRows(v.procId, est.read(form)) : [];   // проверка до создания: чтобы не осталась отгрузка без строк
+      const rows = plan ? checkDraftRows(v.procId, est.read(form), false, true) : [];   // проверка до создания: чтобы не осталась отгрузка без строк
       const sh = createShipment({ ...v, docs: plan ? [] : ['Спецификация.pdf', 'Сводная ведомость.pdf', 'Сопроводительное письмо.pdf'], outputProductId: processor(v.procId).outputProductId, arrPlan: null, managerId: u.id });
       rows.forEach(r => addLot(sh, draftChem(r)));   // строка = партия без спецификации
-      if (plan) logEvent('shipment', sh.id, 'Спецификации ещё нет; ХЧ примерно: ' + rows.map(draftRowText).join('; '));
+      if (plan) logEvent('shipment', sh.id, 'Плановая отгрузка, спецификации ещё нет. План: ' + rows.map(draftRowText).join('; '));
       toast(`Отгрузка ${sh.id} создана`, 'ok');
       setTimeout(() => { go(H.shipment(sh.id)); if (!plan) formAddSpec(sh); }, 0);
     },
@@ -3142,23 +3232,23 @@ function formAddSpec(sh) {
   const drafts = draftLotsOf(sh);   // v1.9.10: спецификация уточняет партии без спецификации
   const optA = assets.map(a => `<option value="${a.id}">${esc(a.name + (a.external ? ' — внешний' : ''))}</option>`).join('');
   let seq = 0;
-  const rowHtml = () => { const i = ++seq; return `<tr class="sp-row" data-row="${i}">
+  const rowHtml = lotId => { const i = ++seq; return `<tr class="sp-row${lotId ? ' has-was' : ''}" data-row="${i}"${lotId ? ` data-lot="${esc(lotId)}"` : ''}>
     <td><select name="a_${i}" id="f_a_${i}"><option value="">—</option>${optA}</select></td>
     <td><select name="src_${i}" id="f_src_${i}"><option value="">—</option></select></td>
-    <td class="num"><input type="text" inputmode="decimal" class="numfmt" name="aug_${i}" placeholder="г"></td>
-    <td class="num"><input type="text" inputmode="decimal" class="numfmt" name="agg_${i}" placeholder="г"></td>
-    <td class="num"><input type="text" inputmode="decimal" class="numfmt" name="lig_${i}" placeholder="г"></td>
+    <td class="num"><input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="aug_${i}" placeholder="г"></td>
+    <td class="num"><input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="agg_${i}" placeholder="г"></td>
+    <td class="num"><input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="lig_${i}" placeholder="г"></td>
     <td class="num calc" data-c="au_${i}">—</td>
     <td class="num calc" data-c="ag_${i}">—</td>
-    <td class="num"><button type="button" class="btn sm icon" data-rm="${i}" title="Убрать строку">×</button></td></tr>`; };
+    <td class="num"><button type="button" class="btn sm icon" data-rm="${i}" title="Убрать строку">×</button></td></tr>${lotId ? `<tr class="sp-was" data-wasrow="${i}"><td colspan="8" class="muted small" data-was="${i}"></td></tr>` : ''}`; };
   const num = el => !el ? null : el.classList.contains('numfmt') ? parseIn(el.value) : (el.value === '' ? null : Number(el.value));
-  const readRows = form => [...form.querySelectorAll('tr.sp-row')].map(tr => { const i = tr.dataset.row; const E = nm => form.elements[nm]; return { i, assetId: E('a_' + i).value, sourceId: E('src_' + i).value, gAu: num(E('aug_' + i)), gAg: num(E('agg_' + i)), lig: num(E('lig_' + i)) }; });
+  const readRows = form => [...form.querySelectorAll('tr.sp-row')].map(tr => { const i = tr.dataset.row; const E = nm => form.elements[nm]; return { i, lotId: tr.dataset.lot || null, assetId: E('a_' + i).value, sourceId: E('src_' + i).value, gAu: num(E('aug_' + i)), gAg: num(E('agg_' + i)), lig: num(E('lig_' + i)) }; });
   const setCalc = (form, key, text) => { const td = form.querySelector(`[data-c="${key}"]`); if (td) td.innerHTML = text; };
   /* доли из граммов без округления — чтобы массы партий в точности равнялись введённым */
-  const owners = (rows, tot) => rows.filter(r => r.assetId).map(r => ({ assetId: r.assetId, sourceId: r.sourceId || null, gAu: r.gAu, gAg: r.gAg, lig: r.lig, shareAu: tot.Au ? (r.gAu || 0) / tot.Au * 100 : 0, shareAg: tot.Ag ? (r.gAg || 0) / tot.Ag * 100 : 0 }));
+  const owners = (rows, tot) => rows.filter(r => r.assetId).map(r => ({ lotId: r.lotId, assetId: r.assetId, sourceId: r.sourceId || null, gAu: r.gAu, gAg: r.gAg, lig: r.lig, shareAu: tot.Au ? (r.gAu || 0) / tot.Au * 100 : 0, shareAg: tot.Ag ? (r.gAg || 0) / tot.Ag * 100 : 0 }));
   openForm({
     title: `Добавить спецификацию · ${sh.id}`, tag: stage('mvp1'), wide: true,
-    note: drafts.length ? '<div class="note info small">Строки заполнены примерными данными — уточните по спецификации.</div>' : '',
+    note: drafts.length ? '<div class="note info small">Строки взяты из плана. Поправьте по спецификации цифры, собственника и происхождение; партии, которых в спецификации нет, уберите из формы.</div>' : '',
     fields: [
       { type: 'row', cols: '1fr 1fr', fields: [
         { name: 'specNo', label: '№ спецификации', type: 'text', value: `СП-${sh.id.replace('ОТ-', '')}-${n}`, required: true },
@@ -3172,7 +3262,8 @@ function formAddSpec(sh) {
         { name: 'Ag_conc', label: 'Ag, % <span class="muted small">(расч.)</span>', type: 'number', step: '0.01' },
       ] },
       { type: 'section', label: 'Собственники и происхождение' },
-      { type: 'html', html: `<table class="tbl compact spec-rows" id="specRows"><thead><tr><th>Собственник</th><th>Происхождение</th><th class="num">Au, г</th><th class="num">Ag, г</th><th class="num">Лигатура, г</th><th class="num">Доля Au</th><th class="num">Доля Ag</th><th></th></tr></thead><tbody>${(drafts.length ? drafts : [null]).map(() => rowHtml()).join('')}</tbody></table><div style="margin-top:6px"><button type="button" class="btn sm" id="addRow">+ Добавить строку</button> <span class="muted small">граммы и лигатура по собственнику — из спецификации; суммы по строкам должны равняться итогу</span></div>` },
+      { type: 'html', html: `<table class="tbl compact spec-rows" id="specRows"><thead><tr><th>Собственник</th><th>Происхождение</th><th class="num">Au, г</th><th class="num">Ag, г</th><th class="num">Лигатура, г</th><th class="num">Доля Au</th><th class="num">Доля Ag</th><th></th></tr></thead><tbody>${(drafts.length ? drafts : [null]).map(dl => rowHtml(dl && dl.id)).join('')}</tbody></table><div style="margin-top:6px"><button type="button" class="btn sm" id="addRow">+ Добавить строку</button> <span class="muted small">граммы и лигатура по собственнику — из спецификации; суммы по строкам должны равняться итогу</span></div>` },
+      ...(drafts.length ? [{ name: 'rest', label: 'Плановые партии, которых нет в этой спецификации', type: 'select', full: true, options: [{ value: 'keep', label: 'Оставить по плану — на них придёт другая спецификация' }, { value: 'drop', label: 'Отменить — они не поедут' }], value: 'keep' }] : []),
     ],
     live: (v, form) => {
       if (!form.dataset.spWired) {
@@ -3181,7 +3272,7 @@ function formAddSpec(sh) {
         else form.elements['a_1'].value = d;
         form.addEventListener('input', e => { form.dataset.last = e.target.name || ''; if (/^(aug|agg|lig)_1$/.test(e.target.name || '')) form.dataset.row1Touched = '1'; }, true);
         form.querySelector('#addRow').onclick = () => { form.querySelector('#specRows tbody').insertAdjacentHTML('beforeend', rowHtml()); form.dataset.last = ''; form.dispatchEvent(new Event('input')); };
-        form.addEventListener('click', e => { const b = e.target.closest('[data-rm]'); if (!b) return; const tr = form.querySelector(`tr.sp-row[data-row="${b.dataset.rm}"]`); if (form.querySelectorAll('tr.sp-row').length > 1) tr.remove(); form.dataset.last = ''; form.dispatchEvent(new Event('input')); });
+        form.addEventListener('click', e => { const b = e.target.closest('[data-rm]'); if (!b) return; const tr = form.querySelector(`tr.sp-row[data-row="${b.dataset.rm}"]`); if (form.querySelectorAll('tr.sp-row').length > 1) { const wr = form.querySelector(`tr.sp-was[data-wasrow="${b.dataset.rm}"]`); if (wr) wr.remove(); tr.remove(); } form.dataset.last = ''; form.dispatchEvent(new Event('input')); });
       }
       const last = form.dataset.last || ''; const active = document.activeElement;
       const lig = v.ligMass || 0;
@@ -3195,9 +3286,14 @@ function formAddSpec(sh) {
       const tot = { Au: v.Au_mass || 0, Ag: v.Ag_mass || 0 };
       // первая строка повторяет итог, пока её не правили руками и она единственная; остальные строки заполняются руками
       if (!form.dataset.row1Touched && form.querySelectorAll('tr.sp-row').length === 1) { const E = nm => form.elements[nm]; if (E('aug_1') && active !== E('aug_1')) E('aug_1').value = fmtIn(tot.Au || ''); if (E('agg_1') && active !== E('agg_1')) E('agg_1').value = fmtIn(tot.Ag || ''); if (E('lig_1') && active !== E('lig_1')) E('lig_1').value = fmtIn(lig || ''); }
+      form.querySelectorAll('tr.sp-row').forEach(tr => { const i = tr.dataset.row, aEl = form.elements['a_' + i], sEl = form.elements['src_' + i]; if (!aEl || !sEl) return; syncSourceOptions(form, aEl.value || '', 'src_' + i); if (sEl.dataset.owner !== undefined && sEl.dataset.owner !== aEl.value) sEl.value = aEl.value; sEl.dataset.owner = aEl.value; });   // v1.9.13: сменили собственника — происхождение снова «собственный» (иначе прежний собственник оставался бы «источником»)
       const rows = readRows(form);
-      rows.forEach(r => syncSourceOptions(form, r.assetId || '', 'src_' + r.i));
       const own = owners(rows, tot);
+      /* v1.9.13: что было примерно — под строкой; примерные строки, не вошедшие в спецификацию, — отдельным выбором */
+      rows.forEach(r => { const box = form.querySelector(`[data-was="${r.i}"]`); if (!box) return; const dl = r.lotId && drafts.find(x => x.id === r.lotId); box.textContent = dl ? `по плану: ${dl.ligMass ? 'лигатура ' + fmtIn(dl.ligMass) + ' г · ' : ''}Au ${fmtIn(dl.Au_mass_our)} г · Ag ${fmtIn(dl.Ag_mass_our)} г` + (r.assetId && (r.assetId !== dl.assetId || resolveSource(r.assetId, r.sourceId) !== dl.sourceId) ? ' · ' + lotWhoText(dl.assetId, dl.sourceId) : '') : ''; });
+      const left = matchPlanRows(rows.filter(r => r.assetId).map(r => ({ lotId: r.lotId, assetId: r.assetId, sourceId: r.sourceId || null })), drafts);
+      const nUpd = drafts.length - left.length;
+      { const fr = form.elements.rest, wrap = fr && fr.closest('.fld'); if (wrap) wrap.style.display = left.length ? '' : 'none'; }
       rows.forEach(r => { setCalc(form, 'au_' + r.i, tot.Au && r.gAu != null ? r2(r.gAu / tot.Au * 100) + ' %' : '—'); setCalc(form, 'ag_' + r.i, tot.Ag && r.gAg != null ? r2(r.gAg / tot.Ag * 100) + ' %' : '—'); });
       const sumAu = r1(sum(own, o => o.gAu || 0)), sumAg = r1(sum(own, o => o.gAg || 0)), sumLig = r1(sum(own, o => o.lig || 0));
       const okAu = Math.abs(sumAu - tot.Au) < 0.06, okAg = Math.abs(sumAg - tot.Ag) < 0.06, okLig = Math.abs(sumLig - lig) < 0.06;
@@ -3222,7 +3318,7 @@ function formAddSpec(sh) {
       }).join('');
       const warn = [dup ? `Спецификация ${esc(dup.specNo)} в этой отгрузке уже есть (партий: ${dup.lots.length}) — проверьте номер.` : '', dupRow ? 'Две строки с одним собственником и происхождением — объедините их.' : ''].filter(Boolean);
       const ind = (lbl, ok, sm, t) => `<span class="${ok ? 'pos' : 'neg'}" title="${ok ? 'сумма по строкам равна итогу' : `по строкам ${fmtNum(sm, 1)} г, итог ${fmtNum(t, 1)} г`}">${lbl} ${t ? r2(sm / t * 100) : 0} %</span>`;
-      return `${warn.length ? `<div class="note warn small">${warn.join('<br>')}</div>` : ''}<div class="lr"><span>Будет создано партий: <b>${own.length || '—'}</b></span><b>${ind('Au', okAu, sumAu, tot.Au)} · ${ind('Ag', okAg, sumAg, tot.Ag)} · ${ind('лигатура', okLig, sumLig, lig)}</b></div><table class="tbl compact" style="width:100%;margin:6px 0 0"><thead><tr><th></th><th class="num">Масса</th><th class="num">Au, %</th><th class="num">Ag, %</th><th class="num">ХЧ Au</th><th class="num">ХЧ Ag</th><th>Договор</th></tr></thead><tbody>${trs}</tbody>${own.length > 1 ? `<tfoot><tr><td><b>Итого</b></td><td class="num"><b>${fmtKg(lig)}</b></td><td class="num"><b>${v.Au_conc != null ? v.Au_conc + ' %' : '—'}</b></td><td class="num"><b>${v.Ag_conc != null ? v.Ag_conc + ' %' : '—'}</b></td><td class="num"><b>${fmtKg(r1(hcAu))}</b></td><td class="num"><b>${fmtKg(r1(hcAg))}</b></td><td></td></tr></tfoot>` : ''}</table>`;
+      return `${warn.length ? `<div class="note warn small">${warn.join('<br>')}</div>` : ''}${left.length ? `<div class="lr"><span>${v.rest === 'drop' ? 'Будут отменены' : 'Останутся по плану'}</span><b>${left.map(dl => esc(dl.id + ' · ' + lotWhoText(dl.assetId, dl.sourceId))).join('<br>')}</b></div>` : ''}<div class="lr"><span>${drafts.length ? `Партий по спецификации: <b>${own.length || '—'}</b>${own.length ? ` <span class="muted">— уточняется плановых ${Math.min(nUpd, own.length)}, новых ${Math.max(0, own.length - nUpd)}</span>` : ''}` : `Будет создано партий: <b>${own.length || '—'}</b>`}</span><b>${ind('Au', okAu, sumAu, tot.Au)} · ${ind('Ag', okAg, sumAg, tot.Ag)} · ${ind('лигатура', okLig, sumLig, lig)}</b></div><table class="tbl compact" style="width:100%;margin:6px 0 0"><thead><tr><th></th><th class="num">Масса</th><th class="num">Au, %</th><th class="num">Ag, %</th><th class="num">ХЧ Au</th><th class="num">ХЧ Ag</th><th>Договор</th></tr></thead><tbody>${trs}</tbody>${own.length > 1 ? `<tfoot><tr><td><b>Итого</b></td><td class="num"><b>${fmtKg(lig)}</b></td><td class="num"><b>${v.Au_conc != null ? v.Au_conc + ' %' : '—'}</b></td><td class="num"><b>${v.Ag_conc != null ? v.Ag_conc + ' %' : '—'}</b></td><td class="num"><b>${fmtKg(r1(hcAu))}</b></td><td class="num"><b>${fmtKg(r1(hcAg))}</b></td><td></td></tr></tfoot>` : ''}</table>`;
     },
     submit: (v, form) => {
       const tot = { Au: v.Au_mass || 0, Ag: v.Ag_mass || 0 };
@@ -3233,12 +3329,16 @@ function formAddSpec(sh) {
       const sumAu = r1(sum(own, o => o.gAu)), sumAg = r1(sum(own, o => o.gAg)), sumLig = r1(sum(own, o => o.lig));
       if (Math.abs(sumAu - tot.Au) > 0.06 || Math.abs(sumAg - tot.Ag) > 0.06 || Math.abs(sumLig - (v.ligMass || 0)) > 0.06) throw new Error(`Сумма по строкам не равна итогу спецификации: Au ${fmtNum(sumAu, 1)} из ${fmtNum(tot.Au, 1)} г, Ag ${fmtNum(sumAg, 1)} из ${fmtNum(tot.Ag, 1)} г, лигатура ${fmtNum(sumLig, 1)} из ${fmtNum(v.ligMass || 0, 1)} г.`);
       const specNo = (v.specNo || '').trim();
-      { const dr = draftLotsOf(sh); own.forEach(o => { o.into = dr.find(x => draftKey(x.assetId, x.sourceId) === draftKey(o.assetId, o.sourceId)) || null; }); }   // та же строка «собственник × происхождение» → уточняется партия без спецификации
+      const dr = draftLotsOf(sh), rest = matchPlanRows(own, dr), drop = v.rest === 'drop';   // строка формы помнит свою плановую партию; плановых партий одного собственника может быть несколько
+      const upd = own.filter(o => o.into).length;
+      let made;
       if (own.length === 1) {
         const o = own[0];
-        const l = addLot(sh, { into: o.into, assetId: o.assetId, specNo, ligMass: v.ligMass, Au_conc: v.Au_conc, Ag_conc: v.Ag_conc, Au_mass: tot.Au, Ag_mass: tot.Ag, specOur: v.spec, sourceId: o.sourceId }); logEvent('shipment', sh.id, `Добавлена спецификация ${specNo} → партия ${l.id}`); toast(`Спецификация ${specNo}: партия ${l.id} создана`, 'ok'); return;
-      }
-      const created = splitSpecLots(sh, { specNo, specOur: v.spec, ligMass: v.ligMass, Au_conc: v.Au_conc, Ag_conc: v.Ag_conc, Au_mass: tot.Au, Ag_mass: tot.Ag, owners: own }); toast(`Спецификация ${specNo}: создано партий ${created.length} (${created.map(l => l.id).join(', ')})`, 'ok');
+        made = [addLot(sh, { into: o.into, assetId: o.assetId, specNo, ligMass: v.ligMass, Au_conc: v.Au_conc, Ag_conc: v.Ag_conc, Au_mass: tot.Au, Ag_mass: tot.Ag, specOur: v.spec, sourceId: o.sourceId })]; logEvent('shipment', sh.id, `Добавлена спецификация ${specNo} → партия ${made[0].id}${upd ? ' (уточнена плановая)' : ''}`);
+      } else made = splitSpecLots(sh, { specNo, specOur: v.spec, ligMass: v.ligMass, Au_conc: v.Au_conc, Ag_conc: v.Ag_conc, Au_mass: tot.Au, Ag_mass: tot.Ag, owners: own });
+      if (rest.length && drop) { rest.forEach(removeDraftLot); logEvent('shipment', sh.id, `Отменены плановые партии, которых нет в спецификации ${specNo}: ${rest.map(x => x.id + ' ' + lotWhoText(x.assetId, x.sourceId)).join('; ')}`); }
+      const nNew = made.length - upd;
+      toast(`Спецификация ${specNo}: ` + [upd ? `уточнено партий ${upd}` : '', nNew ? `создано партий ${nNew}` : ''].filter(Boolean).join(', ') + ` (${made.map(l => l.id).join(', ')})` + (rest.length ? (drop ? `; плановых партий отменено: ${rest.length}` : `; плановых партий осталось: ${rest.length}`) : ''), 'ok');
     },
     submitLabel: 'Создать',
   });
@@ -3302,7 +3402,7 @@ function viewLots() {
   return listPage({
     id: 'lots', title: 'Партии', titleExtra: stage('mvp1'), subtitle: 'Учётные партии внутри отгрузок: четыре разреза химии, плановый и итоговый выход.',
     rows: vis.lots(), search: r => [r.id, assetName(r.assetId), procName(shipment(r.shipmentId).procId)].join(' '),
-    filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => r.assetId }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => shipment(r.shipmentId).procId }],
+    filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'spec', label: 'Спецификация', options: [{ value: 'fact', label: 'есть' }, { value: 'plan', label: 'ещё нет (по плану)' }], get: r => r.noSpec ? 'plan' : 'fact' }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => r.assetId }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => shipment(r.shipmentId).procId }],
     quick: [{ key: 'arb', label: 'Требуется арбитраж', test: r => r.arbitrationRequired && !r.finalConfirmed }, { key: 'noconf', label: 'Без итоговых показателей', test: r => r.status === 'Прибыла' && !r.finalConfirmed }],
     cols: lotCols({ withShipment: true }), rowHref: r => H.lot(r.id), totals: true, defaultSort: { key: 'id', dir: 'desc' },
   });
@@ -3348,7 +3448,7 @@ function viewLot(id) {
     { l: 'Происхождение металла', v: `${originCell(l.assetId, l.sourceId)} <span class="muted small">→ счёт «${VAT_NAME(isVat(l.assetId, l.sourceId))}»</span>` },
   ], 'c3')}</div>`;
   let body = '';
-  if (t.cur === 'main') body = shipBlock + (l.noSpec ? '<div class="note info small">Без спецификации: массы примерные. Уточняются, когда в отгрузку добавляют спецификацию.</div>' : '') + `<div class="panel"><div class="pt"><h2>Договор и выход</h2></div>${fields([
+  if (t.cur === 'main') body = shipBlock + (l.noSpec ? (l.status === 'Отмена отправки' ? '<div class="note info small">Партия была в плане отгрузок, но не поехала. Плановые массы сохранены для сравнения с фактом.</div>' : '<div class="note info small">Партия по плану отгрузок: спецификации ещё нет. Когда она появится, «Добавить спецификацию» в отгрузке заменит плановые массы фактическими.</div>') : '') + planFactPanel(l) + `<div class="panel"><div class="pt"><h2>Договор и выход</h2></div>${fields([
     { l: 'Договор переработки', v: pc ? refLink('procContract', pc.id, pcNo(pc)) + ' <span class="muted small">зафиксирован при приёмке</span>' : '<span class="muted">фиксируется при приёмке</span>' },
     { l: 'Плановый выход Au / Ag', v: `${fmtKg(l.Au_yield_plan)} / ${fmtKg(l.Ag_yield_plan)}` }, { l: 'Итоговый выход Au / Ag', v: l.finalConfirmed ? `<b>${fmtKg(l.Au_yield_final)} / ${fmtKg(l.Ag_yield_final)}</b>` : null },
     { l: 'Требуется арбитраж', v: l.arbitrationRequired ? '<span class="badge amber">да</span>' : yesNo(false) }, { l: 'Итоговые показатели подтверждены', v: l.finalConfirmed ? `<span class="chk">✓ ${esc(user(l.confirmedBy).name)}, ${fmtD(l.confirmedAt)}, источник: ${sourceName(l.finalSource)}</span>` : yesNo(false) },
@@ -3366,7 +3466,7 @@ function viewLot(id) {
   if (t.cur === 'accr') body = `<div class="panel">${table({ id: 'lotaccr2', cols: accrualCols(), rows: accs, rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER })}</div>`;
   if (t.cur === 'tx') body = `<div class="panel"><div class="pt"><h2>Транзакции по счетам по партии</h2><span class="muted small">списания при отправке на следующий этап переработки (А4)</span></div>${txTable(txs)}</div>`;
   if (t.cur === 'hist') body = eventsPanel('lot', id);
-  return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + refLink('shipment', sh.id) + ' / ' + esc(id), title: 'Партия ' + esc(id), titleExtra: badge(l.status) + (l.noSpec && l.status === 'Планируется' ? ' <span class="badge grey">без спецификации</span>' : '') + (l.arbitrationRequired && !l.finalConfirmed ? ' <span class="badge amber">требуется арбитраж</span>' : ''), subtitle: `${esc(assetName(l.assetId))} → ${esc(procName(sh.procId))} · ` + (l.noSpec ? `примерно Au ${fmtKg(l.Au_mass_our)} / Ag ${fmtKg(l.Ag_mass_our)}` : `лигатурная масса ${fmtKg(l.ligMass)} · Au ${fmtPct(l.Au_conc_our)} / Ag ${fmtPct(l.Ag_conc_our)} (наша)`), actions })}
+  return `${pageHeader({ crumbs: link('#/shipments', 'Отгрузки МПФ') + ' / ' + refLink('shipment', sh.id) + ' / ' + esc(id), title: 'Партия ' + esc(id), titleExtra: badge(l.status) + (l.noSpec ? ' <span class="badge amber">по плану</span>' : '') + (l.arbitrationRequired && !l.finalConfirmed ? ' <span class="badge amber">требуется арбитраж</span>' : ''), subtitle: `${esc(assetName(l.assetId))} → ${esc(procName(sh.procId))} · ` + (l.noSpec ? `по плану: Au ${fmtKg(l.Au_mass_our)} / Ag ${fmtKg(l.Ag_mass_our)}` : `лигатурная масса ${fmtKg(l.ligMass)} · Au ${fmtPct(l.Au_conc_our)} / Ag ${fmtPct(l.Ag_conc_our)} (наша)`), actions })}
   ${(() => { if (l.status !== 'В переработке') return ''; const fin = DB.accruals.filter(a => a.lotId === l.id && a.type === 'final' && a.status !== 'Отменено'); const finDone = fin.length && fin.every(a => a.status === 'Исполнено'); if (l.finalConfirmed) return finDone ? '' : `<div class="note ok small"><b>Итоговые показатели подтверждены.</b> Осталось: финальные начисления исполнит планировщик в плановую дату — ${fin.filter(a => a.status !== 'Исполнено').map(a => a.metal + ' ' + fmtD(a.planDate)).join(', ')}. После этого партия перейдёт в «Завершена переработка».</div>`; if (cutFilled(l, 'proc') || cutFilled(l, 'arb')) return l.arbitrationRequired && !cutFilled(l, 'arb') ? `<div class="note warn small"><b>Следующий шаг:</b> расхождение с заводом выше порога — внесите показатели арбитража («Сценарии → Внести показатели арбитража»), затем подтвердите итоговые показатели.</div>` : `<div class="note info small"><b>Следующий шаг:</b> показатели переработчика внесены — «Сценарии → Подтвердить итоговые показатели». Система посчитает итоговый выход и пересчитает финальные начисления.</div>`; return `<div class="note info small"><b>Следующий шаг:</b> когда завод пришлёт акт приёмки — «Сценарии → Внести показатели переработчика» (его химия по металлам). Пока их нет, подтвердить итог нельзя; предварительные начисления идут по нашей химии независимо от этого.</div>`; })()}${t.html}${body}`;
 }
 function formChem(l, cut) {
@@ -3383,11 +3483,11 @@ function formChem(l, cut) {
     fields: [
       { type: 'row', label: 'Золото', cols: '1fr 1fr', fields: [
       { name: 'Au_conc', label: 'Au: концентрация, %', type: 'number', step: '0.01', required: true, value: dAu ? dAu.conc : (cur('Au_conc_' + cut) || l.Au_conc_our), hint: dAu ? `наша химия ${l.Au_conc_our} %` : '' },
-      { name: 'Au_yield', label: 'Au: итоговый выход, г', type: 'number', step: '0.1', required: true, value: dAu ? dAu.yld : (cur('Au_yield_' + cut) || l.Au_yield_plan), hint: dAu ? `плановый выход по нашей химии ${fmtG(l.Au_yield_plan)}` : '' },
+      { name: 'Au_yield', label: 'Au: итоговый выход, г', type: 'grams', step: '0.1', required: true, value: dAu ? dAu.yld : (cur('Au_yield_' + cut) || l.Au_yield_plan), hint: dAu ? `плановый выход по нашей химии ${fmtG(l.Au_yield_plan)}` : '' },
       ] },
       { type: 'row', label: 'Серебро', cols: '1fr 1fr', fields: [
       { name: 'Ag_conc', label: 'Ag: концентрация, %', type: 'number', step: '0.01', required: true, value: dAg ? dAg.conc : (cur('Ag_conc_' + cut) || l.Ag_conc_our), hint: dAg ? `наша химия ${l.Ag_conc_our} %` : '' },
-      { name: 'Ag_yield', label: 'Ag: итоговый выход, г', type: 'number', step: '0.1', required: true, value: dAg ? dAg.yld : (cur('Ag_yield_' + cut) || l.Ag_yield_plan), hint: dAg ? `плановый выход по нашей химии ${fmtG(l.Ag_yield_plan)}` : '' },
+      { name: 'Ag_yield', label: 'Ag: итоговый выход, г', type: 'grams', step: '0.1', required: true, value: dAg ? dAg.yld : (cur('Ag_yield_' + cut) || l.Ag_yield_plan), hint: dAg ? `плановый выход по нашей химии ${fmtG(l.Ag_yield_plan)}` : '' },
       ] },
     ],
     live: v => { const th = DB.arbThresholds; return METALS.map(m => { const d = r2((v[m + '_conc'] || 0) - l[m + '_conc_our']); const bad = Math.abs(d) > th.find(t => t.metal === m).value; return `<div class="lr"><span>${m}: масса по химии ${fmtG(r1(l.ligMass * (v[m + '_conc'] || 0) / 100))}, расхождение с нашей концентрацией</span><b class="${bad ? 'neg' : ''}">${d > 0 ? '+' : ''}${fmtNum(d, 2)} п.п.${bad ? ' — выше порога' : ''}</b></div>`; }).join(''); },
@@ -3424,7 +3524,7 @@ function formEditOurChem(l) {
     note: `<div class="note warn">Ключевые поля документа меняются только через процесс с обязательной причиной. После сохранения партия перепроводится (А4): для отгрузки от промежуточного переработчика списание пересчитывается на новую массу.</div>`,
     fields: [
       { type: 'row', label: 'Лигатура и химия', cols: '1.4fr 1fr 1fr', fields: [
-        { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', value: l.ligMass, required: true },
+        { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', value: l.ligMass, required: true },
         { name: 'Au_conc', label: 'Au, %', type: 'number', step: '0.01', value: l.Au_conc_our, required: true },
         { name: 'Ag_conc', label: 'Ag, %', type: 'number', step: '0.01', value: l.Ag_conc_our, required: true },
       ] },
@@ -3447,7 +3547,13 @@ function viewAccruals() {
     cols: accrualCols({ withLot: true, withAsset: true }), rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER,
     kanban: { statuses: ['Планируется', 'Исполнено', 'Отменено'], status: r => r.status, card: r => `<div class="kt"><span>${esc(r.id)} ${metalTag(r.metal)}</span><span class="muted">${fmtD(r.planDate)}</span></div><div class="km">${r.type === 'prelim' ? 'предварительное' : 'финальное'} · ${fmtKg(r.factMass != null ? r.factMass : r.calcMass != null ? r.calcMass : r.planMass)}<br>${esc(r.lotId)} · ${esc(assetName(r.assetId))}</div>` },
     note: `<div class="note info small">Календарь по плановой дате и фильтр «Ожидает итоговых показателей» — представления MVP-2; здесь фильтр реализован быстрой кнопкой.</div>`,
-    after: (() => { const fc = forecastAccruals(sh => canSee(sh.groupId)); return fc.length ? `<div class="panel" style="margin-top:14px"><div class="pt"><h2>Прогноз начислений по отгрузкам до приёмки</h2><span class="badge grey">${fc.length} · виртуальные</span><span class="muted small">плановые, отправленные и прибывшие отгрузки: от ожидаемой даты приёмки по правилам действующего договора (если его на эту дату ещё нет — последнего); в базе не хранятся, при приёмке заменяются плановыми начислениями</span></div>${table({ id: 'accrfc', compact: true, cols: forecastCols({ withLot: true, withAsset: true }), rows: fc, totals: true, defaultSort: { key: 'planDate', dir: 'asc' } })}${planGapsNote(sh => canSee(sh.groupId))}</div>` : planGapsNote(sh => canSee(sh.groupId)); })(),
+    after: (() => {   // v1.9.15: настоящие начисления появляются только при приёмке. До неё — прогноз; по плановым партиям он нужен плану выхода металла, а здесь по умолчанию скрыт
+      const all = forecastAccruals(sh => canSee(sh.groupId)); if (!all.length) return planGapsNote(sh => canSee(sh.groupId));
+      const st = UI.filters.accrfc || (UI.filters.accrfc = { q: '' }), kind = st.kind || 'spec';
+      const nSpec = all.filter(f => !f.estimate).length, nPlan = all.length - nSpec, fc = kind === 'spec' ? all.filter(f => !f.estimate) : kind === 'plan' ? all.filter(f => f.estimate) : all;
+      const seg = (v, label, n) => `<button class="btn sm ${kind === v ? 'on' : ''}" data-filter-set="accrfc|kind|${v}">${label} <span class="muted">${n}</span></button>`;
+      return `<div class="panel" style="margin-top:14px"><div class="pt"><h2>Прогноз начислений по отгрузкам до приёмки</h2><div class="btn-group" style="flex:none">${seg('spec', 'Со спецификацией', nSpec)}${seg('plan', 'По плану', nPlan)}${seg('all', 'Все', all.length)}</div></div><div class="muted small" style="margin:-2px 0 8px">Виртуальные: в базе не хранятся, при приёмке заменяются начислениями. Считаются от ожидаемой даты приёмки по правилам договора.</div>${table({ id: 'accrfc', compact: true, cols: forecastCols({ withLot: true, withAsset: true }), rows: fc, totals: true, defaultSort: { key: 'planDate', dir: 'asc' }, empty: kind === 'spec' ? 'По партиям со спецификацией прогноза нет' : 'Нет записей' })}${planGapsNote(sh => canSee(sh.groupId))}</div>`;
+    })(),
   });
 }
 function viewAccrual(id) {
@@ -3540,7 +3646,7 @@ function viewProcContract(id) {
   <div class="panel">${fields([{ l: 'Номер договора (системный)', v: `<b>${esc(pcSysNo(c))}</b>` }, { l: 'Номер по печатной версии', v: c.no ? esc(c.no) : null }, { l: 'Доп. соглашение', v: c.ds ? esc(c.ds) : null },
     { l: 'Собственник', v: esc(assetName(c.assetId)) }, { l: 'Переработчик', v: esc(procName(c.procId)) + ` <span class="muted">(${isRefinery(c.procId) ? 'АЗ' : 'промежуточный'})</span>` }, { l: 'Виды сырья', v: esc(pcProductNames(c)) },
     { l: 'Дата заключения', v: c.signed ? fmtD(c.signed) : null }, { l: 'Период действия', v: c.dateFrom || c.dateTo ? `${fmtD(c.dateFrom)} – ${fmtD(c.dateTo)}` : null }, { l: 'Файл договора', v: c.file ? `<span class="att-file" title="вложение (имитация)">${ICON_CLIP}${esc(c.file)}</span>` : null },
-    { l: 'Извлечение (отгрузки без спецификации)', v: exL ? esc(exL) : '<span class="muted">не задано</span>' },
+    { l: 'Извлечение (плановые партии)', v: exL ? esc(exL) : '<span class="muted">не задано</span>' },
     prevC ? { l: 'Прежний договор', v: refLink('procContract', prevC.id, pcNo(prevC)) + ' ' + badge(prevC.status) } : null, nextC.length ? { l: 'Следующая редакция', v: nextC.map(x => refLink('procContract', x.id, pcNo(x)) + ' ' + badge(x.status)).join('<br>') } : null,
     c.comment ? { l: 'Комментарий', v: esc(c.comment), span: 3 } : null])}</div>
   ${t.html}${body}`;
@@ -3584,9 +3690,34 @@ function chainPanel(sh) {
     </div></div>`;
 }
 
+/* v1.9.13: кнопки блока «Партии» зависят от состояния отгрузки.
+   Партий нет — выбор в самом блоке (спецификация или примерно); есть примерные — главная кнопка «Добавить спецификацию» и рядом правка примерных масс; всё по спецификации — только спецификация. */
+/* v1.9.14: отменённая плановая партия в действующей отгрузке остаётся в списке, но в суммы и счётчики не идёт (у отменённой отгрузки считаются все её партии, как раньше) */
+function countLots(sh) { const ls = DB.lots.filter(l => l.shipmentId === sh.id); return sh.status === 'Отмена отправки' ? ls : ls.filter(l => l.status !== 'Отмена отправки'); }
+function lotCounts(l) { if (l.status !== 'Отмена отправки') return true; const sh = shipment(l.shipmentId); return !sh || sh.status === 'Отмена отправки'; }
+function lotsHead(sh) {
+  const canAdd = ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status), planned = sh.status === 'Планируется';
+  if (planned && !lotsOf(sh.id).length) return '';   // партий нет совсем — выбор в самом блоке
+  const planBtn = !planned ? '' : draftLotsOf(sh).length ? '<button class="btn sm" data-act="editEstimate">Изменить план</button> ' : !activeLotsOf(sh).length ? '<button class="btn sm" data-act="editEstimate">Внести по плану</button> ' : '';
+  return planBtn + (canAdd ? '<button class="btn primary sm" data-act="addSpec">+ Добавить спецификацию</button>' : '');
+}
+function lotsFoot(sh) { return sh.status === 'Планируется' && draftLotsOf(sh).length ? '<div class="muted small" style="margin-top:8px">Спецификация заменит плановые массы фактическими. Без неё отгрузку нельзя отправить.</div>' : ''; }
+/* v1.9.14: «как было по плану» рядом с фактом — прямо в карточке партии. Полноценный отчёт план-факт — позже, данные для него копятся в журнале плана */
+function planFactPanel(l) {
+  const log = l.planLog || [], p = lotPlan(l); if (!p) return '';
+  const who = x => esc(lotWhoText(x.assetId, x.sourceId));
+  const dev = (f, pl) => pl > 0 && f != null ? `${f - pl >= 0 ? '+' : '−'}${fmtKg(Math.abs(r1(f - pl)))} <span class="muted small">${f - pl >= 0 ? '+' : '−'}${fmtPct(r2(Math.abs(f - pl) / pl * 100))}</span>` : '<span class="muted">—</span>';
+  const cmp = l.noSpec ? '' : `<table class="tbl compact"><thead><tr><th></th><th class="num">Лигатура</th><th class="num">Au</th><th class="num">Ag</th><th>Собственник, происхождение</th></tr></thead><tbody>
+    <tr><td>По плану <span class="muted small">на ${fmtD(p.at)}</span></td><td class="num">${fmtKg(p.lig)}</td><td class="num">${fmtKg(p.Au)}</td><td class="num">${fmtKg(p.Ag)}</td><td>${who(p)}</td></tr>
+    <tr><td>По спецификации ${esc(l.specNo || '')}</td><td class="num">${fmtKg(l.ligMass)}</td><td class="num">${fmtKg(l.Au_mass_our)}</td><td class="num">${fmtKg(l.Ag_mass_our)}</td><td>${who(l)}</td></tr>
+    <tr><td><b>Отклонение</b></td><td class="num">${dev(l.ligMass, p.lig)}</td><td class="num">${dev(l.Au_mass_our, p.Au)}</td><td class="num">${dev(l.Ag_mass_our, p.Ag)}</td><td></td></tr></tbody></table>`;
+  const hist = log.length > 1 ? `${cmp ? '<div class="muted small" style="margin:10px 0 4px">Как менялся план</div>' : ''}<table class="tbl compact"><thead><tr><th>Дата</th><th class="num">Лигатура</th><th class="num">Au</th><th class="num">Ag</th><th>Собственник, происхождение</th></tr></thead><tbody>${log.map(x => x.cancelled ? `<tr><td>${fmtD(x.at)}</td><td colspan="4" class="muted">убрана из плана: не поедет</td></tr>` : `<tr><td>${fmtD(x.at)}</td><td class="num">${fmtKg(x.lig)}</td><td class="num">${fmtKg(x.Au)}</td><td class="num">${fmtKg(x.Ag)}</td><td>${who(x)}</td></tr>`).join('')}</tbody></table>` : '';
+  if (!cmp && !hist) return '';
+  return `<div class="panel"><div class="pt"><h2>${l.noSpec ? 'Как менялся план' : 'План и факт'}</h2></div>${cmp}${l.noSpec ? hist.replace('<div class="muted small" style="margin:10px 0 4px">Как менялся план</div>', '') : hist}</div>`;
+}
 function lotsEmpty(sh) {
   if (sh.status === 'Отправлена') return `<div class="empty-state"><div><b>Партий пока нет.</b> Добавьте спецификацию кнопкой справа вверху блока — партии создадутся по её строкам. Без партий отгрузку нельзя принять в переработку: по партиям считается плановый выход и идут начисления.</div><div class="muted small">Партия — единица сырья с отдельным НП и своей химией: лигатурная масса, концентрация и масса каждого металла по нашей химии, файл спецификации. Обычно в отгрузке 1–3 партии.</div></div>`;
-  if (sh.status === 'Планируется') return `<div class="muted" style="padding:10px 0">Партий нет. <a data-act="editEstimate">Внести ХЧ без спецификации</a> — чтобы отгрузка попала в план выхода металла.</div>`;
+  if (sh.status === 'Планируется') return `<div class="lots-choice"><div><button class="btn primary sm" data-act="addSpec">+ Добавить спецификацию</button><div class="muted small">Документ на руках: фактические массы по собственникам.</div></div><div><button class="btn sm" data-act="editEstimate">Внести по плану</button><div class="muted small">Документа ещё нет: партии по плану отгрузок, чтобы отгрузка попала в план выхода металла.</div></div></div>`;
   return `<div class="muted" style="padding:10px 0">Партий нет${sh.status === 'Отмена отправки' ? ' — отправка отменена' : ''}.</div>`;
 }
 
@@ -3833,7 +3964,7 @@ function formNewDeal() {
 }
 function formAddContract(d) {
   let oSeq = 0;
-  const oRow = () => { const i = ++oSeq; return `<tr class="or-row" data-row="${i}"><td><select name="os_${i}" id="f_os_${i}"><option value="">—</option></select></td><td class="calc" data-c="omn_${i}">—</td><td class="num calc" data-c="oav_${i}">—</td><td class="num"><input type="text" inputmode="decimal" class="numfmt" name="om_${i}" placeholder="г"></td><td class="num calc" data-c="osh_${i}">—</td><td class="num"><button type="button" class="btn sm icon" data-rm="${i}" title="Убрать строку">×</button></td></tr>`; };
+  const oRow = () => { const i = ++oSeq; return `<tr class="or-row" data-row="${i}"><td><select name="os_${i}" id="f_os_${i}"><option value="">—</option></select></td><td class="calc" data-c="omn_${i}">—</td><td class="num calc" data-c="oav_${i}">—</td><td class="num"><input type="text" inputmode="decimal" autocomplete="off" class="numfmt" name="om_${i}" placeholder="г"></td><td class="num calc" data-c="osh_${i}">—</td><td class="num"><button type="button" class="btn sm icon" data-rm="${i}" title="Убрать строку">×</button></td></tr>`; };
   const readO = form => [...form.querySelectorAll('tr.or-row')].map(tr => { const i = tr.dataset.row; return { i, sourceId: form.elements['os_' + i].value, mass: parseIn(form.elements['om_' + i].value) }; });
   const setO = (form, key, html) => { const td = form.querySelector(`[data-c="${key}"]`); if (td) td.innerHTML = html; };
   const assets = ownerAssets().filter(a => canSee(a.groupId) && !a.external);
@@ -3845,9 +3976,9 @@ function formAddContract(d) {
       { name: 'assetId', label: 'Продавец (собственник)', type: 'select', options: assets.map(a => ({ value: a.id, label: a.name })), value: defAsset.id, required: true },
       { name: 'pickupLocId', label: 'Место забора', type: 'select', options: DB.locations.filter(l => l.type !== 'asset').concat(DB.locations.filter(l => l.type === 'asset')).map(l => ({ value: l.id, label: l.name })), value: d.pickupLocId, required: true },
       { name: 'date', label: 'Дата контракта', type: 'date', value: DB.today, required: true, max: DB.today, hint: 'дата списания; не позже учётной' },
-      { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', required: true, value: d.metal === 'Au' ? 12002.4 : 20014 },
+      { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', required: true, value: d.metal === 'Au' ? 12002.4 : 20014 },
       { name: 'fineness', label: 'Проба, %', type: 'number', step: '0.01', required: true, value: 99.99, hint: 'чистота аффинированного металла по паспорту завода; 99,99 % по умолчанию' },
-      { name: 'mass', label: 'Масса итоговая (хим. чистая), г', type: 'number', step: '0.1', hint: 'подставлено лигатурная × проба; поправьте по паспорту слитков, если отличается' },
+      { name: 'mass', label: 'Масса итоговая (хим. чистая), г', type: 'grams', step: '0.1', hint: 'подставлено лигатурная × проба; поправьте по паспорту слитков, если отличается' },
       { name: 'vat', label: 'Счёт списания', type: 'select', options: [{ value: '0', label: 'без НДС — собственный металл' }, { value: '1', label: 'с НДС — покупной металл' }], value: '0', required: true, full: true, hint: 'покупной металл продаётся только с НДС, на экспорт или в ЕАЭС' },
       { type: 'html', html: `<div id="orWrap"><div class="fsec" style="margin:4px 0 6px">Происхождение металла (у кого куплено сырьё)</div><table class="tbl compact or-rows" id="orRows"><thead><tr><th>Происхождение (компания)</th><th>Контур</th><th class="num">На счёте</th><th class="num">Масса ХЧ, г</th><th class="num">Доля</th><th></th></tr></thead><tbody>${oRow()}</tbody></table><div style="margin-top:6px"><button type="button" class="btn sm" id="addORow">+ Добавить строку</button> <span class="muted small">если в контракте металл от нескольких компаний; сумма строк = масса контракта</span></div></div>` },
     ],
@@ -3892,7 +4023,7 @@ function formEditContract(c) {
   openForm({
     title: `Изменить контракт ${c.id}`, tag: stage('mvp2', 'А38 «Изменить»'),
     note: `<div class="note warn">Ключевые поля меняются процессом с обязательной причиной; после сохранения контракт перепроводится (А12): списание приводится к новой массе и дате, расход лимита пересчитывается. При проверке остатка учитывается собственное списание контракта — ложной нехватки не возникает.</div>`,
-    fields: [{ name: 'mass', label: 'Масса итоговая, г', type: 'number', step: '0.1', value: c.mass, required: true }, { name: 'date', label: 'Дата контракта', type: 'date', value: c.date, required: true, max: DB.today }, { name: 'reason', label: 'Причина изменения', type: 'textarea', required: true, full: true }],
+    fields: [{ name: 'mass', label: 'Масса итоговая, г', type: 'grams', step: '0.1', value: c.mass, required: true }, { name: 'date', label: 'Дата контракта', type: 'date', value: c.date, required: true, max: DB.today }, { name: 'reason', label: 'Причина изменения', type: 'textarea', required: true, full: true }],
     live: v => { const acc = account(c.accountId); const avail = r1(acc.balance + c.mass); return `<div class="lr"><span>Доступно на счёте с учётом собственного списания</span><b>${fmtKg(avail)}</b></div><div class="lr"><span>Остаток после изменения</span><b class="${avail - v.mass < 0 ? 'neg' : ''}">${fmtKg(r1(avail - v.mass))}${avail - v.mass < 0 ? ' — остаток станет отрицательным (предупреждение)' : ''}</b></div><div class="lr"><span>Новая стоимость</span><b>${fmtUsd(r2(c.quote * v.mass / OZ))}</b></div>`; },
     submit: v => { const w = changeSalesContract(c, { mass: v.mass, date: v.date }, v.reason); refreshDealStatus(d); toast('Контракт изменён и перепроведён', 'ok'); w.forEach(x => toast(x, 'warn', 9000)); },
   });
@@ -4018,7 +4149,7 @@ function formCorrection(a) {
   openForm({
     title: `Корректировка остатка: ${accountName(a)}`, tag: stage('mvp1', '3.3.8'),
     note: `<div class="note warn">Ручная транзакция без документа-основания: расхождения по сверке, металл по квартальному паспорту на шлак, возврат проб. Создаёт только администратор.</div>`,
-    fields: [{ name: 'reason', label: 'Основание', type: 'select', options: opt(CORRECTION_REASONS), required: true }, a.vat ? { name: 'sourceId', label: 'Происхождение (у кого куплен металл)', type: 'select', options: assetSources(a.assetId).filter(x => x.id !== a.assetId).map(x => ({ value: x.id, label: x.name })), required: true } : null, { name: 'qty', label: 'Количество, г (со знаком)', type: 'number', step: '0.1', required: true }, { name: 'date', label: 'Дата (по документу)', type: 'date', value: DB.today, required: true, max: DB.today, hint: 'для шлака — дата паспорта; металл падает на остаток этой датой' }, { name: 'comment', label: 'Комментарий / номер документа', type: 'textarea', required: true, full: true }],
+    fields: [{ name: 'reason', label: 'Основание', type: 'select', options: opt(CORRECTION_REASONS), required: true }, a.vat ? { name: 'sourceId', label: 'Происхождение (у кого куплен металл)', type: 'select', options: assetSources(a.assetId).filter(x => x.id !== a.assetId).map(x => ({ value: x.id, label: x.name })), required: true } : null, { name: 'qty', label: 'Количество, г (со знаком)', type: 'grams', step: '0.1', required: true }, { name: 'date', label: 'Дата (по документу)', type: 'date', value: DB.today, required: true, max: DB.today, hint: 'для шлака — дата паспорта; металл падает на остаток этой датой' }, { name: 'comment', label: 'Комментарий / номер документа', type: 'textarea', required: true, full: true }],
     live: v => `<div class="lr"><span>Остаток после корректировки</span><b>${fmtKg(r1(a.balance + (v.qty || 0)))}</b></div>`,
     submit: v => { addCorrection(a, v.qty, v.date, v.comment, v.reason, v.sourceId); toast('Корректировка проведена', 'ok'); },
   });
@@ -4063,11 +4194,11 @@ function formNewTransfer() {
       { name: 'toLocId', label: 'Куда', type: 'select', options: DB.locations.map(l => ({ value: l.id, label: l.name })), value: 'L-C1', required: true },
       { name: 'carrierId', label: 'Спецперевозчик', type: 'select', options: optCarriers(), required: true },
       { name: 'date', label: 'Дата перемещения', type: 'date', value: DB.today, required: true, max: DB.today },
-      { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', value: 12002.4 },
+      { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', value: 12002.4 },
       { name: 'Au_fineness', label: 'Au: проба, %', type: 'number', step: '0.01', value: 99.99, hint: 'пусто — металл не перемещается' },
-      { name: 'Au_mass', label: 'Au: хим. чистая масса, г', type: 'number', step: '0.1', hint: 'подставлено лигатурная × проба; можно поправить' },
+      { name: 'Au_mass', label: 'Au: хим. чистая масса, г', type: 'grams', step: '0.1', hint: 'подставлено лигатурная × проба; можно поправить' },
       { name: 'Ag_fineness', label: 'Ag: проба, %', type: 'number', step: '0.01', hint: 'пусто — металл не перемещается' },
-      { name: 'Ag_mass', label: 'Ag: хим. чистая масса, г', type: 'number', step: '0.1', hint: 'подставлено лигатурная × проба; можно поправить' },
+      { name: 'Ag_mass', label: 'Ag: хим. чистая масса, г', type: 'grams', step: '0.1', hint: 'подставлено лигатурная × проба; можно поправить' },
       { name: 'comment', label: 'Комментарий', type: 'text', full: true },
     ],
     live: (v, form) => {
@@ -4110,10 +4241,10 @@ function viewLimit(id) {
   <div class="panel"><div class="pt"><h2>Контракты продажи со ссылкой на лимит</h2><span class="muted small">отменённые не входят в расход</span></div>${table({ id: 'lsc', compact: true, rows: scs, rowHref: r => H.contract(r.id), rowClass: r => r.status === 'Отменена' ? 'dim' : '', cols: [{ key: 'id', label: 'Контракт', val: r => r.id }, { key: 'deal', label: 'Сделка / клиент', val: r => `${r.dealId} · ${client(deal(r.dealId).clientId).name}` }, { key: 'date', label: 'Дата', val: r => fmtD(r.date) }, { key: 'mass', label: 'Масса ХЧ', num: true, render: r => fmtKg(r.mass) }, { key: 'lig', label: 'Лигатура (расход)', num: true, render: r => fmtKg(contractLig(r)), total: sumCol(r => r.status !== 'Отменена' ? contractLig(r) : 0) }, { key: 'status', label: 'Статус', render: r => badge(r.status) }], totals: true })}</div>
   <div class="panel"><div class="pt"><h2>Перемещения со ссылкой на лимит</h2></div>${table({ id: 'ltr', compact: true, rows: trs, rowHref: r => H.transfer(r.id), rowClass: r => r.status === 'Отменено' ? 'dim' : '', cols: [{ key: 'id', label: 'Перемещение', val: r => r.id }, { key: 'date', label: 'Дата', val: r => fmtD(r.date) }, { key: 'route', label: 'Маршрут', val: r => `${locName(r.fromLocId)} → ${locName(r.toLocId)}` }, { key: 'mass', label: 'Лигатура ' + l.metal + ' (расход)', num: true, render: r => fmtKg(transferLig(r, l.metal)), total: sumCol(r => r.status === 'Проведено' ? transferLig(r, l.metal) : 0) }, { key: 'status', label: 'Статус', render: r => badge(r.status) }], totals: true })}</div>`;
 }
-function formAddAdj(l) { openForm({ title: `Корректировка лимита ${l.name}`, tag: stage('mvp1'), fields: [{ name: 'qty', label: 'Количество, г (со знаком)', type: 'number', step: '0.1', required: true }, { name: 'date', label: 'Дата документа', type: 'date', value: DB.today, required: true }, { name: 'comment', label: 'Комментарий / документ', type: 'textarea', required: true, full: true }], live: v => `<div class="lr"><span>Установлено после корректировки</span><b>${fmtKg(r1(limitInstalled(l) + (v.qty || 0)))}</b></div><div class="lr"><span>Остаток</span><b>${fmtKg(r1(limitRemaining(l) + (v.qty || 0)))}</b></div>`, submit: v => { addLimitAdjustment(l, v.qty, v.date, v.comment); toast('Корректировка добавлена, «Установлено» пересчитано', 'ok'); } }); }
+function formAddAdj(l) { openForm({ title: `Корректировка лимита ${l.name}`, tag: stage('mvp1'), fields: [{ name: 'qty', label: 'Количество, г (со знаком)', type: 'grams', step: '0.1', required: true }, { name: 'date', label: 'Дата документа', type: 'date', value: DB.today, required: true }, { name: 'comment', label: 'Комментарий / документ', type: 'textarea', required: true, full: true }], live: v => `<div class="lr"><span>Установлено после корректировки</span><b>${fmtKg(r1(limitInstalled(l) + (v.qty || 0)))}</b></div><div class="lr"><span>Остаток</span><b>${fmtKg(r1(limitRemaining(l) + (v.qty || 0)))}</b></div>`, submit: v => { addLimitAdjustment(l, v.qty, v.date, v.comment); toast('Корректировка добавлена, «Установлено» пересчитано', 'ok'); } }); }
 function formNewLimit() {
   openForm({ title: 'Внести лимит по полученной лицензии', tag: stage('mvp1'), note: `<div class="note info">В MVP лимит вносится вручную; процесс получения лицензии — после MVP. У собственника по металлу может действовать только один лимит (А18): прежний переводится в «Архив».</div>`,
-    fields: [{ name: 'assetId', label: 'Собственник', type: 'select', options: optAssets(), required: true }, { name: 'metal', label: 'Металл', type: 'select', options: optMetals(), required: true }, { name: 'dateFrom', label: 'Период: начало', type: 'date', value: '2027-01-01', required: true }, { name: 'dateTo', label: 'Период: окончание', type: 'date', value: '2027-12-31', required: true }, { name: 'volume', label: 'Установленный объём, г', type: 'number', step: '0.1', required: true, value: 100000 }, { name: 'doc', label: 'Документ-основание', type: 'text', value: 'Лицензия.pdf' }, { name: 'status', label: 'Статус', type: 'select', options: opt(['Действует', 'Архив']) }],
+    fields: [{ name: 'assetId', label: 'Собственник', type: 'select', options: optAssets(), required: true }, { name: 'metal', label: 'Металл', type: 'select', options: optMetals(), required: true }, { name: 'dateFrom', label: 'Период: начало', type: 'date', value: '2027-01-01', required: true }, { name: 'dateTo', label: 'Период: окончание', type: 'date', value: '2027-12-31', required: true }, { name: 'volume', label: 'Установленный объём, г', type: 'grams', step: '0.1', required: true, value: 100000 }, { name: 'doc', label: 'Документ-основание', type: 'text', value: 'Лицензия.pdf' }, { name: 'status', label: 'Статус', type: 'select', options: opt(['Действует', 'Архив']) }],
     live: v => { const ex = activeLimit(v.assetId, v.metal); return ex && v.status === 'Действует' ? `<span class="neg">У ${esc(assetName(v.assetId))} по ${v.metal} уже действует ${esc(ex.name)} — сохранение будет заблокировано, пока он не переведён в архив.</span>` : '<span class="muted">Проверка А18 пройдена</span>'; },
     submit: v => { const l = createLimit(v); toast('Лимит ' + l.name + ' создан', 'ok'); setTimeout(() => go(H.limit(l.id)), 0); } });
 }
@@ -4289,7 +4420,7 @@ function formNewRecon(accId) {
   const accs = vis.accounts().filter(a => a.type === 'processor');
   const months = []; for (let i = 1; i <= 6; i++) { const d = new Date(DB.today + 'T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() - i); months.push(d.toISOString().slice(0, 7)); }
   openForm({ title: 'Акт сверки с переработчиком за месяц', tag: stage('proto'), note: '<div class="note info">Наш остаток на конец месяца — сумма транзакций по дате транзакции (так же BI считает остаток на дату). Остаток по выписке завода вводится вручную. Расхождение закрывает корректировка администратора.</div>',
-    fields: [{ name: 'accountId', label: 'Учётный счёт металла', type: 'select', options: accs.map(a => ({ value: a.id, label: accountName(a) })), value: accId || (accs[0] && accs[0].id), required: true }, { name: 'period', label: 'Месяц', type: 'select', options: months.map(m => ({ value: m, label: m.slice(5) + '.' + m.slice(0, 4) })), required: true }, { name: 'plantBalance', label: 'Остаток по выписке завода, г', type: 'number', step: '0.1', required: true }, { name: 'comment', label: 'Комментарий', type: 'textarea', full: true }],
+    fields: [{ name: 'accountId', label: 'Учётный счёт металла', type: 'select', options: accs.map(a => ({ value: a.id, label: accountName(a) })), value: accId || (accs[0] && accs[0].id), required: true }, { name: 'period', label: 'Месяц', type: 'select', options: months.map(m => ({ value: m, label: m.slice(5) + '.' + m.slice(0, 4) })), required: true }, { name: 'plantBalance', label: 'Остаток по выписке завода, г', type: 'grams', step: '0.1', required: true }, { name: 'comment', label: 'Комментарий', type: 'textarea', full: true }],
     live: v => { const a = account(v.accountId); if (!a) return ''; const ours = balanceOnDate(a.id, lastDayOfMonth(v.period)); const diff = r1((v.plantBalance || 0) - ours); return `<div class="lr"><span>Наш остаток на ${fmtD(lastDayOfMonth(v.period))}</span><b>${fmtKg(ours)}</b></div><div class="lr"><span>Расхождение (завод − мы)</span><b class="${Math.abs(diff) >= 0.05 ? 'neg' : 'pos'}">${fmtKg(diff)} → ${Math.abs(diff) < 0.05 ? 'Сверено' : 'Расхождение'}</b></div>`; },
     submit: v => { const r = createReconciliation(account(v.accountId), v.period, v.plantBalance, v.comment); toast('Акт сверки ' + r.id + ' создан: ' + r.status, r.status === 'Сверено' ? 'ok' : 'warn'); }, submitLabel: 'Создать акт' });
 }
@@ -4305,26 +4436,28 @@ const optLocs = (types) => DB.locations.filter(l => !types || types.includes(l.t
 
 /* ---------- отгрузка ---------- */
 function formEditShipment(sh) {
-  openForm({ title: `Редактировать отгрузку ${sh.id}`, tag: stage('mvp1'), note: '<div class="note info">Поля, не влияющие на учёт и суммы, правятся свободно.</div>',
-    fields: [{ name: 'carrierId', label: 'Перевозчик', type: 'select', options: DB.carriers.map(c => ({ value: c.id, label: c.name + (c.kind === 'regular' ? ' (обычный)' : ' (спец)') })), value: sh.carrierId }, { name: 'sentPlan', label: 'Дата отправки: план', type: 'date', value: sh.sentPlan, hint: sh.status === 'Планируется' ? 'плановая отгрузка: факт отправки и плановое прибытие пересчитаются' : '' }, { name: 'arrPlan', label: 'Дата прибытия: план', type: 'date', value: sh.arrPlan || '' }, !isAccepted(sh) && sh.status !== 'Отмена отправки' ? { name: 'acceptLagDays', label: 'Срок приёмки, дней', type: 'number', step: '1', min: 0, max: 60, value: shipLag(sh), hint: 'от прибытия, календарные; для плана: ожидаемая приёмка = прибытие + срок' } : null, { name: 'docs', label: 'Документы (через запятую)', type: 'text', value: (sh.docs || []).join(', '), full: true }, { name: 'comment', label: 'Комментарий', type: 'textarea', value: sh.comment || '', full: true }],
-    submit: v => { if (v.acceptLagDays !== undefined && v.acceptLagDays !== shipLag(sh)) setShipLag(sh, v.acceptLagDays); editShipment(sh, { carrierId: v.carrierId, sentPlan: v.sentPlan, arrPlan: v.arrPlan || null, docs: v.docs.split(',').map(x => x.trim()).filter(Boolean), comment: v.comment }); toast('Сохранено', 'ok'); } });
+  openForm({ title: `Редактировать отгрузку ${sh.id}`, tag: stage('mvp1'), note: sh.status === 'Планируется' ? '<div class="note info">Плановая отгрузка: можно менять всё — откуда, переработчика, вид сырья, перевозчика и даты.</div>' : '<div class="note info">Поля, не влияющие на учёт и суммы, правятся свободно.</div>',
+    fields: [...(sh.status === 'Планируется' ? [{ name: 'fromLocId', label: 'Откуда', type: 'select', options: optLocs(['asset', 'processor']), value: sh.fromLocId }, { name: 'procId', label: 'Переработчик', type: 'select', options: optProcs(), value: sh.procId }, { name: 'productId', label: 'Вид сырья', type: 'select', options: rawTypes().map(p => ({ value: p.id, label: p.name })), value: sh.productId }] : []), { name: 'carrierId', label: 'Перевозчик', type: 'select', options: DB.carriers.map(c => ({ value: c.id, label: c.name + (c.kind === 'regular' ? ' (обычный)' : ' (спец)') })), value: sh.carrierId }, { name: 'sentPlan', label: 'Дата отправки: план', type: 'date', value: sh.sentPlan, hint: sh.status === 'Планируется' ? 'плановая отгрузка: факт отправки и плановое прибытие пересчитаются' : '' }, { name: 'arrPlan', label: 'Дата прибытия: план', type: 'date', value: sh.arrPlan || '' }, !isAccepted(sh) && sh.status !== 'Отмена отправки' ? { name: 'acceptLagDays', label: 'Срок приёмки, дней', type: 'number', step: '1', min: 0, max: 60, value: shipLag(sh), hint: 'от прибытия, календарные; для плана: ожидаемая приёмка = прибытие + срок' } : null, { name: 'docs', label: 'Документы (через запятую)', type: 'text', value: (sh.docs || []).join(', '), full: true }, { name: 'comment', label: 'Комментарий', type: 'textarea', value: sh.comment || '', full: true }],
+    submit: v => { const planned = sh.status === 'Планируется', oldArr = sh.arrPlan || '', moved = planned && (v.sentPlan !== sh.sentPlan || v.fromLocId !== sh.fromLocId || v.procId !== sh.procId);   // v1.9.14: у плановой меняется и маршрут; прибытие пересчитывается, если его не правили руками
+      if (planned) { checkPlanRoute(v); if (v.fromLocId !== sh.fromLocId || v.procId !== sh.procId || v.productId !== sh.productId) changeShipment(sh, { fromLocId: v.fromLocId, procId: v.procId, productId: v.productId }, 'правка плана'); }
+      if (v.acceptLagDays !== undefined && v.acceptLagDays !== shipLag(sh)) setShipLag(sh, v.acceptLagDays); editShipment(sh, { carrierId: v.carrierId, sentPlan: v.sentPlan, arrPlan: moved && (v.arrPlan || '') === oldArr ? null : v.arrPlan || null, docs: v.docs.split(',').map(x => x.trim()).filter(Boolean), comment: v.comment }); toast('Сохранено', 'ok'); } });
 }
 function formChangeShipment(sh) {
   openForm({ title: `Изменить ключевые поля: отгрузка ${sh.id}`, tag: stage('mvp2', 'А38'), note: CHANGE_NOTE, wide: true,
-    fields: [{ name: 'fromLocId', label: 'Откуда', type: 'select', options: optLocs(['asset', 'processor']), value: sh.fromLocId }, { name: 'procId', label: 'Переработчик', type: 'select', options: optProcs(), value: sh.procId }, { name: 'productId', label: 'Вид сырья', type: 'select', options: rawTypes().map(p => ({ value: p.id, label: p.name })), value: sh.productId }, { name: 'sentFact', label: 'Дата отправки: факт', type: 'date', value: sh.sentFact, max: DB.today }, REASON_FIELD],
+    fields: [{ name: 'fromLocId', label: 'Откуда', type: 'select', options: optLocs(['asset', 'processor']), value: sh.fromLocId }, { name: 'procId', label: 'Переработчик', type: 'select', options: optProcs(), value: sh.procId }, { name: 'productId', label: 'Вид сырья', type: 'select', options: rawTypes().map(p => ({ value: p.id, label: p.name })), value: sh.productId }, ...(sh.status === 'Планируется' ? [] : [{ name: 'sentFact', label: 'Дата отправки: факт', type: 'date', value: sh.sentFact, max: DB.today }]), REASON_FIELD],
     live: v => { const from = locById(v.fromLocId); return from && from.type === 'processor' ? `<div class="lr"><span>Откуда — локация переработчика</span><b class="warn">списания партий будут перепроведены датой ${fmtD(v.sentFact)} со счетов собственников партий (${esc(shipAssetNames(sh))}) × ${esc(from.name)}</b></div>` : `<span class="muted">Собственник задаётся в партиях (${esc(shipAssetNames(sh))}). Партии будут перепроведены (А4); транзакций у отгрузки с площадки собственника нет</span>`; },
     submit: v => { const { reason, ...data } = v; changeShipment(sh, data, reason); toast('Отгрузка изменена, партии перепроведены', 'ok'); } });
 }
 function formSetStatus(kind, rec, statuses) {
   openForm({ title: `Сменить статус вручную: ${rec.id}`, tag: stage('mvp1'), note: '<div class="note warn">В MVP-1 статус переводит пользователь как обычное поле, без проверок переходов (3.2.1). Администратор может вернуть статус назад; проведение документа приводит транзакции в соответствие.</div>',
-    fields: [{ name: 'status', label: 'Статус', type: 'select', options: opt(statuses), value: rec.status }],
-    submit: v => { if (kind === 'shipment') setShipmentStatus(rec, v.status); else if (kind === 'lot') { rec.status = v.status; postLot(rec); logEvent('lot', rec.id, 'Статус изменён вручную: ' + v.status); } else if (kind === 'accrual') { rec.status = v.status; if (v.status !== 'Исполнено') { rec.factDate = null; rec.factMass = null; } else if (!rec.factDate) { rec.factDate = minDate(DB.today, rec.planDate); rec.factMass = rec.type === 'prelim' ? rec.planMass : (rec.calcMass != null ? rec.calcMass : rec.planMass); } postAccrual(rec); completeLotIfDone(lot(rec.lotId)); logEvent('accrual', rec.id, 'Статус изменён вручную: ' + v.status); } else if (kind === 'deal') { rec.status = v.status; logEvent('deal', rec.id, 'Статус изменён вручную: ' + v.status); } else if (kind === 'contract') { rec.status = v.status; postSalesContract(rec); logEvent('contract', rec.id, 'Статус изменён вручную: ' + v.status); } else if (kind === 'transfer') { rec.status = v.status; postTransfer(rec); logEvent('transfer', rec.id, 'Статус изменён вручную: ' + v.status); } else if (kind === 'payment') { rec.status = v.status; refreshDealStatus(deal(rec.dealId)); } else if (kind === 'procContract') { const was = rec.status; rec.status = v.status; logEvent('procContract', rec.id, `Статус изменён администратором вручную: ${was} → ${v.status}`); } toast('Статус изменён', 'ok'); } });
+    fields: [{ name: 'status', label: 'Статус', type: 'select', options: opt(statuses.filter(s => statusChoices(kind, rec).includes(s))), value: rec.status, hint: statusChoices(kind, rec).length < statuses.length ? 'спецификации нет — отправить нельзя' : '' }],
+    submit: v => { if (kind === 'shipment') setShipmentStatus(rec, v.status); else if (kind === 'lot') setLotStatus(rec, v.status); else if (kind === 'accrual') { rec.status = v.status; if (v.status !== 'Исполнено') { rec.factDate = null; rec.factMass = null; } else if (!rec.factDate) { rec.factDate = minDate(DB.today, rec.planDate); rec.factMass = rec.type === 'prelim' ? rec.planMass : (rec.calcMass != null ? rec.calcMass : rec.planMass); } postAccrual(rec); completeLotIfDone(lot(rec.lotId)); logEvent('accrual', rec.id, 'Статус изменён вручную: ' + v.status); } else if (kind === 'deal') { rec.status = v.status; logEvent('deal', rec.id, 'Статус изменён вручную: ' + v.status); } else if (kind === 'contract') { rec.status = v.status; postSalesContract(rec); logEvent('contract', rec.id, 'Статус изменён вручную: ' + v.status); } else if (kind === 'transfer') { rec.status = v.status; postTransfer(rec); logEvent('transfer', rec.id, 'Статус изменён вручную: ' + v.status); } else if (kind === 'payment') { rec.status = v.status; refreshDealStatus(deal(rec.dealId)); } else if (kind === 'procContract') { const was = rec.status; rec.status = v.status; logEvent('procContract', rec.id, `Статус изменён администратором вручную: ${was} → ${v.status}`); } toast('Статус изменён', 'ok'); } });
 }
 
 /* ---------- начисления ---------- */
 function formChangeAccrual(a) {
   openForm({ title: `Изменить фактические данные: ${a.id}`, tag: stage('mvp2', 'А38'), note: CHANGE_NOTE,
-    fields: [{ name: 'factDate', label: 'Фактическая дата', type: 'date', value: a.factDate, required: true, max: DB.today }, { name: 'factMass', label: 'Фактическая масса, г', type: 'number', step: '0.1', value: a.factMass, required: true }, REASON_FIELD],
+    fields: [{ name: 'factDate', label: 'Фактическая дата', type: 'date', value: a.factDate, required: true, max: DB.today }, { name: 'factMass', label: 'Фактическая масса, г', type: 'grams', step: '0.1', value: a.factMass, required: true }, REASON_FIELD],
     live: v => `<div class="lr"><span>Транзакция на ${esc(accountName(account(a.accountId)))}</span><b class="${v.factMass < 0 ? 'neg' : ''}">${fmtKg(v.factMass)} датой ${fmtD(v.factDate)}</b></div>`,
     submit: v => { changeAccrualFact(a, v.factDate, v.factMass, v.reason); toast('Начисление изменено и перепроведено', 'ok'); } });
 }
@@ -4332,7 +4465,7 @@ function formNewAccrual(lotId) {
   const lots = vis.lots().filter(l => l.status === 'В переработке');
   if (!lots.length) { toast('Нет партий в статусе «В переработке»', 'warn'); return; }
   openForm({ title: 'Создать начисление вручную', tag: stage('mvp1'), note: '<div class="note info">В MVP-1 начисления заводит сотрудник по правилам договора; в MVP-2 их создаёт приёмка отгрузки в переработку (А5). Целевой счёт определяется по партии: собственник × переработчик × металл.</div>',
-    fields: [{ name: 'lotId', label: 'Партия', type: 'select', options: lots.map(l => ({ value: l.id, label: `${l.id} · ${assetName(l.assetId)} → ${procShort(shipment(l.shipmentId).procId)}` })), value: lotId || lots[0].id, required: true }, { name: 'metal', label: 'Металл', type: 'select', options: optMetals(), required: true }, { name: 'type', label: 'Тип', type: 'select', options: [{ value: 'prelim', label: 'предварительное' }, { value: 'final', label: 'финальное' }], required: true }, { name: 'seq', label: 'Порядковый номер', type: 'number', value: 1 }, { name: 'planDate', label: 'Плановая дата', type: 'date', value: DB.today, required: true }, { name: 'planMass', label: 'Плановая масса, г', type: 'number', step: '0.1', required: true }, { name: 'comment', label: 'Комментарий', type: 'text', full: true }],
+    fields: [{ name: 'lotId', label: 'Партия', type: 'select', options: lots.map(l => ({ value: l.id, label: `${l.id} · ${assetName(l.assetId)} → ${procShort(shipment(l.shipmentId).procId)}` })), value: lotId || lots[0].id, required: true }, { name: 'metal', label: 'Металл', type: 'select', options: optMetals(), required: true }, { name: 'type', label: 'Тип', type: 'select', options: [{ value: 'prelim', label: 'предварительное' }, { value: 'final', label: 'финальное' }], required: true }, { name: 'seq', label: 'Порядковый номер', type: 'number', value: 1 }, { name: 'planDate', label: 'Плановая дата', type: 'date', value: DB.today, required: true }, { name: 'planMass', label: 'Плановая масса, г', type: 'grams', step: '0.1', required: true }, { name: 'comment', label: 'Комментарий', type: 'text', full: true }],
     live: v => { const l = lot(v.lotId); if (!l) return ''; const ex = accrualsOfLot(l.id).filter(a => a.metal === v.metal && a.type === 'final' && a.status !== 'Отменено'); return `<div class="lr"><span>Плановый выход ${v.metal} по партии</span><b>${fmtKg(l[v.metal + '_yield_plan'])}</b></div>${v.type === 'final' && ex.length ? `<div class="lr"><span></span><b class="neg">По ${v.metal} уже есть финальное начисление (${ex[0].id}) — финальное ровно одно</b></div>` : ''}`; },
     submit: v => { const l = lot(v.lotId); if (v.type === 'final' && accrualsOfLot(l.id).some(a => a.metal === v.metal && a.type === 'final' && a.status !== 'Отменено')) throw new Error('Финальное начисление по металлу — ровно одно.'); const a = createAccrualManual(l, v); toast('Начисление ' + a.id + ' создано', 'ok'); } });
 }
@@ -4359,7 +4492,7 @@ function formProcContract(c) {
       { name: 'file', label: 'Файл договора', type: 'file', value: c ? c.file || '' : '' },
       { name: 'dateFrom', label: 'Действует с', type: 'date', value: c ? c.dateFrom || '' : DB.today },
       { name: 'dateTo', label: 'Действует по', type: 'date', value: c ? c.dateTo || '' : addDays(DB.today, 364) },
-      { name: 'extrAu', label: 'Извлечение Au, %', type: 'number', step: '0.01', min: 0, max: 100, value: c ? c.extrAu : null, hint: 'необязательно; для отгрузок без спецификации' },
+      { name: 'extrAu', label: 'Извлечение Au, %', type: 'number', step: '0.01', min: 0, max: 100, value: c ? c.extrAu : null, hint: 'необязательно; для плановых партий' },
       { name: 'extrAg', label: 'Извлечение Ag, %', type: 'number', step: '0.01', min: 0, max: 100, value: c ? c.extrAg : null, hint: 'необязательно' },
       { name: 'comment', label: 'Комментарий', type: 'textarea', value: c ? c.comment : '', full: true }],
     submit: v => {
@@ -4399,7 +4532,7 @@ function formEditContract(c) {
 function formChangeContractFull(c) { // расширенный «Изменить»: масса, дата, продавец, место забора
   const d = deal(c.dealId);
   openForm({ title: `Изменить контракт ${c.id}`, tag: stage('mvp2', 'А38'), note: CHANGE_NOTE + '<div class="note info small">При проверке остатка учитывается собственное списание контракта — ложной нехватки не возникает; при смене счёта пересчитываются старый и новый (А12).</div>', wide: true,
-    fields: [{ name: 'assetId', label: 'Продавец (собственник)', type: 'select', options: optAssets(), value: c.assetId }, { name: 'pickupLocId', label: 'Место забора', type: 'select', options: optLocs(), value: c.pickupLocId }, { name: 'date', label: 'Дата контракта', type: 'date', value: c.date, required: true, max: DB.today }, { name: 'mass', label: 'Масса итоговая, г', type: 'number', step: '0.1', value: c.mass, required: true }, { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', value: c.ligMass }, { name: 'fineness', label: 'Проба, %', type: 'number', step: '0.01', value: c.fineness }, REASON_FIELD],
+    fields: [{ name: 'assetId', label: 'Продавец (собственник)', type: 'select', options: optAssets(), value: c.assetId }, { name: 'pickupLocId', label: 'Место забора', type: 'select', options: optLocs(), value: c.pickupLocId }, { name: 'date', label: 'Дата контракта', type: 'date', value: c.date, required: true, max: DB.today }, { name: 'mass', label: 'Масса итоговая, г', type: 'grams', step: '0.1', value: c.mass, required: true }, { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', value: c.ligMass }, { name: 'fineness', label: 'Проба, %', type: 'number', step: '0.01', value: c.fineness }, REASON_FIELD],
     live: v => { const acc = findAccountByLoc(v.assetId, v.pickupLocId, d.metal, v.assetId === c.assetId ? !!c.vat : false); const own = acc && acc.id === c.accountId ? c.mass : 0; const avail = acc ? r1(acc.balance + own) : null; return `<div class="lr"><span>Счёт-источник</span><b>${acc ? esc(accountName(acc)) + ': доступно ' + fmtKg(avail) : '<span class="neg">счёта нет — будет заблокировано</span>'}</b></div>${acc ? `<div class="lr"><span>Остаток после изменения</span><b class="${avail - v.mass < 0 ? 'neg' : ''}">${fmtKg(r1(avail - v.mass))}${avail - v.mass < 0 ? ' — будет заблокировано' : ''}</b></div>` : ''}<div class="lr"><span>Новая стоимость</span><b>${fmtUsd(r2(c.quote * (v.mass || 0) / OZ))}</b></div>`; },
     submit: v => { const { reason, ...data } = v; const w = changeSalesContract(c, data, reason); c.groupId = asset(c.assetId).groupId; refreshDealStatus(d); toast('Контракт изменён и перепроведён', 'ok'); w.forEach(x => toast(x, 'warn', 9000)); } });
 }
@@ -4410,7 +4543,7 @@ function formEditPayment(p) {
 }
 function formChangeTransfer(t) {
   openForm({ title: `Изменить перемещение ${t.id}`, tag: stage('mvp2', 'А38'), note: CHANGE_NOTE, wide: true,
-    fields: [{ name: 'fromLocId', label: 'Откуда', type: 'select', options: optLocs(), value: t.fromLocId }, { name: 'toLocId', label: 'Куда', type: 'select', options: optLocs(), value: t.toLocId }, { name: 'date', label: 'Дата перемещения', type: 'date', value: t.date, required: true, max: DB.today }, { name: 'ligMass', label: 'Лигатурная масса, г', type: 'number', step: '0.1', value: t.ligMass }, { name: 'Au_mass', label: 'Au: хим. чистая масса, г', type: 'number', step: '0.1', value: t.Au_mass || null }, { name: 'Ag_mass', label: 'Ag: хим. чистая масса, г', type: 'number', step: '0.1', value: t.Ag_mass || null }, REASON_FIELD],
+    fields: [{ name: 'fromLocId', label: 'Откуда', type: 'select', options: optLocs(), value: t.fromLocId }, { name: 'toLocId', label: 'Куда', type: 'select', options: optLocs(), value: t.toLocId }, { name: 'date', label: 'Дата перемещения', type: 'date', value: t.date, required: true, max: DB.today }, { name: 'ligMass', label: 'Лигатурная масса, г', type: 'grams', step: '0.1', value: t.ligMass }, { name: 'Au_mass', label: 'Au: хим. чистая масса, г', type: 'grams', step: '0.1', value: t.Au_mass || null }, { name: 'Ag_mass', label: 'Ag: хим. чистая масса, г', type: 'grams', step: '0.1', value: t.Ag_mass || null }, REASON_FIELD],
     submit: v => { const { reason, ...data } = v; const w = changeTransfer(t, { ...data, Au_mass: data.Au_mass || 0, Ag_mass: data.Ag_mass || 0 }, reason); toast('Перемещение изменено и перепроведено', 'ok'); w.forEach(x => toast(x, 'warn', 9000)); } });
 }
 function formEditTransfer(t) {
@@ -4516,7 +4649,7 @@ function autoTasks(kind, rec) {
     case 'shipment':
       if (rec.status === 'Отправлена' && !DB.lots.some(l => l.shipmentId === rec.id)) add('Добавить партии по спецификациям', 'addLot');   // v1.9.7: для «Планируется» — задачи ниже (плановая ждёт спецификацию, фактической она нужна сразу)
       if (rec.status === 'Планируется' && isPlanShip(rec)) { if (rec.sentPlan <= today) add('Плановая дата отправки ' + fmtD(rec.sentPlan) + ': добавить спецификацию или сдвинуть план', 'addSpec', rec.sentPlan); }
-      else if (rec.status === 'Планируется' && !activeLotsOf(rec).length) add('Добавить спецификацию или внести ХЧ без спецификации', 'addSpec', rec.sentPlan);
+      else if (rec.status === 'Планируется' && !activeLotsOf(rec).length) add('Добавить спецификацию или внести партии по плану', 'addSpec', rec.sentPlan);
       else if (rec.status === 'Планируется' && rec.sentPlan <= today) add('Отметить отправку (план ' + fmtD(rec.sentPlan) + ')', 'dispatch', rec.sentPlan);
       if (rec.status === 'Отправлена' && rec.arrPlan && rec.arrPlan <= today) add('Отметить прибытие', 'arrive', rec.arrPlan);
       if (rec.status === 'Прибыла') add('Отметить приёмку в переработку', 'accept', rec.acceptPlan);
@@ -4574,7 +4707,7 @@ function sidePanel(kind, rec) {
   if (hasStatus) {
     const since = statusSince(kind, id);
     const canSet = isAdmin() && STATUS_ACT[kind];
-    statusHtml = `<div class="sp-block"><div class="sp-h">Статус</div>${canSet ? `<select class="sp-status" data-status-kind="${kind}">${STATUS_SETS[kind].map(s => `<option ${s === rec.status ? 'selected' : ''}>${s}</option>`).join('')}</select>` : `<div class="sp-status-txt">${badge(rec.status)}</div>`}<div class="sp-sub">${since ? 'с ' + fmtD(since) : ''}${canSet ? ' · администратор меняет как поле (MVP-1)' : ' · меняется сценариями (MVP-2)'}</div></div>`;
+    statusHtml = `<div class="sp-block"><div class="sp-h">Статус</div>${canSet ? `<select class="sp-status" data-status-kind="${kind}">${statusChoices(kind, rec).map(s => `<option ${s === rec.status ? 'selected' : ''}>${s}</option>`).join('')}</select>` : `<div class="sp-status-txt">${badge(rec.status)}</div>`}<div class="sp-sub">${since ? 'с ' + fmtD(since) : ''}${canSet ? ' · администратор меняет как поле (MVP-1)' : ' · меняется сценариями (MVP-2)'}${canSet && statusChoices(kind, rec).length < STATUS_SETS[kind].length ? '<br>спецификации нет — отправить нельзя' : ''}</div></div>`;
   } else if (kind === 'license') statusHtml = `<div class="sp-block"><div class="sp-h">Этап</div><div class="sp-status-txt">${badge(rec.status)}</div></div>`;
   const auto = autoTasks(kind, rec), manual = manualTasks(kind, id);
   const showTasks = !['transfer', 'license'].includes(kind);
@@ -4600,7 +4733,7 @@ function renderCardOverlay(r, html) {
   const acts = ov.querySelector('.card-main .ph .actions'); const foot = ov.querySelector('.card-foot');
   if (acts) { foot.appendChild(acts); } else foot.remove();
   ov.querySelector('.card-main').scrollTop = keepScroll; /* перерисовка той же карточки (переключатели, действия) не сбрасывает прокрутку */
-  const sel = ov.querySelector('.sp-status'); if (sel) sel.addEventListener('change', e => { try { const k = e.target.dataset.statusKind; const recx = STATUS_GETTERS[k](r.id); const v = e.target.value; const fn = { shipment: () => setShipmentStatus(recx, v), lot: () => { recx.status = v; postLot(recx); logEvent('lot', recx.id, 'Статус изменён вручную: ' + v); }, accrual: () => { recx.status = v; if (v !== 'Исполнено') { recx.factDate = null; recx.factMass = null; } else if (!recx.factDate) { recx.factDate = minDate(DB.today, recx.planDate); recx.factMass = recx.type === 'prelim' ? recx.planMass : (recx.calcMass != null ? recx.calcMass : recx.planMass); } postAccrual(recx); completeLotIfDone(lot(recx.lotId)); logEvent('accrual', recx.id, 'Статус изменён вручную: ' + v); }, deal: () => { recx.status = v; logEvent('deal', recx.id, 'Статус изменён вручную: ' + v); }, contract: () => { recx.status = v; postSalesContract(recx); logEvent('contract', recx.id, 'Статус изменён вручную: ' + v); }, payment: () => { recx.status = v; refreshDealStatus(deal(recx.dealId)); logEvent('payment', recx.id, 'Статус изменён вручную: ' + v); }, transfer: () => { recx.status = v; postTransfer(recx); logEvent('transfer', recx.id, 'Статус изменён вручную: ' + v); } }[k]; fn(); persist(); render(); toast('Статус изменён', 'ok'); } catch (err) { toast(err.message, 'err', 7000); render(); } });
+  const sel = ov.querySelector('.sp-status'); if (sel) sel.addEventListener('change', e => { try { const k = e.target.dataset.statusKind; const recx = STATUS_GETTERS[k](r.id); const v = e.target.value; const fn = { shipment: () => setShipmentStatus(recx, v), lot: () => setLotStatus(recx, v), accrual: () => { recx.status = v; if (v !== 'Исполнено') { recx.factDate = null; recx.factMass = null; } else if (!recx.factDate) { recx.factDate = minDate(DB.today, recx.planDate); recx.factMass = recx.type === 'prelim' ? recx.planMass : (recx.calcMass != null ? recx.calcMass : recx.planMass); } postAccrual(recx); completeLotIfDone(lot(recx.lotId)); logEvent('accrual', recx.id, 'Статус изменён вручную: ' + v); }, deal: () => { recx.status = v; logEvent('deal', recx.id, 'Статус изменён вручную: ' + v); }, contract: () => { recx.status = v; postSalesContract(recx); logEvent('contract', recx.id, 'Статус изменён вручную: ' + v); }, payment: () => { recx.status = v; refreshDealStatus(deal(recx.dealId)); logEvent('payment', recx.id, 'Статус изменён вручную: ' + v); }, transfer: () => { recx.status = v; postTransfer(recx); logEvent('transfer', recx.id, 'Статус изменён вручную: ' + v); } }[k]; fn(); persist(); render(); toast('Статус изменён', 'ok'); } catch (err) { toast(err.message, 'err', 7000); render(); } });
 }
 function closeCard() { const ov = document.getElementById('cardOverlay'); if (ov) ov.remove(); go(UI.bgRoute && !isCardRoute(UI.bgRoute) ? UI.bgRoute : '#/' + parseRoute().page); }
 function removeCardOverlay() { const ov = document.getElementById('cardOverlay'); if (ov) ov.remove(); }
@@ -4919,10 +5052,10 @@ const ARCH_TABLES = [
   { key: 'lists', name: 'Списки значений', sec: 'refs', stage: 'mvp1', single: true, desc: 'Перечисления для полей-выборов (статусы, типы, формы продажи…). В ELMA365 — поля типа «Категория».', fields: [{ k: 'name', l: 'Список', t: 'str', key: true }, { k: 'values', l: 'Значения', t: 'text', key: true }] },
 
   /* ---------- переработка ---------- */
-  { key: 'procContracts', name: 'Договоры переработки', sec: 'proc', stage: 'mvp1', desc: 'Собственник × переработчик × виды сырья × период (ТЗ «Договоры» v1.3.4). Содержит правила начисления. Договор для партии ищется по дате приёмки среди действующих и архивных; новые условия — новая запись копированием.', fields: [{ k: 'id', l: 'Номер договора (системный ДПР-NNNN)', t: 'id', key: true }, { k: 'no', l: 'Номер по печатной версии', t: 'str', key: true }, { k: 'ds', l: 'Доп. соглашение', t: 'str' }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Проект · Действующий · Архивный · Отменённый', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productIds', l: 'Виды сырья', t: 'list', ref: 'productTypes', key: true }, { k: 'signed', l: 'Дата заключения', t: 'date' }, { k: 'dateFrom', l: 'Действует с', t: 'date', key: true }, { k: 'dateTo', l: 'Действует по', t: 'date', key: true }, { k: 'file', l: 'Файл договора', t: 'file' }, { k: 'prevId', l: 'Прежний договор (источник копии)', t: 'str' }, { k: 'extrAu', l: 'Извлечение Au, % (необязательно; только для партий без спецификации)', t: 'pct' }, { k: 'extrAg', l: 'Извлечение Ag, % (необязательно; только для партий без спецификации)', t: 'pct' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }, { k: 'comment', l: 'Комментарий', t: 'text' }] },
+  { key: 'procContracts', name: 'Договоры переработки', sec: 'proc', stage: 'mvp1', desc: 'Собственник × переработчик × виды сырья × период (ТЗ «Договоры» v1.3.4). Содержит правила начисления. Договор для партии ищется по дате приёмки среди действующих и архивных; новые условия — новая запись копированием.', fields: [{ k: 'id', l: 'Номер договора (системный ДПР-NNNN)', t: 'id', key: true }, { k: 'no', l: 'Номер по печатной версии', t: 'str', key: true }, { k: 'ds', l: 'Доп. соглашение', t: 'str' }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Проект · Действующий · Архивный · Отменённый', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productIds', l: 'Виды сырья', t: 'list', ref: 'productTypes', key: true }, { k: 'signed', l: 'Дата заключения', t: 'date' }, { k: 'dateFrom', l: 'Действует с', t: 'date', key: true }, { k: 'dateTo', l: 'Действует по', t: 'date', key: true }, { k: 'file', l: 'Файл договора', t: 'file' }, { k: 'prevId', l: 'Прежний договор (источник копии)', t: 'str' }, { k: 'extrAu', l: 'Извлечение Au, % (необязательно; только для плановых партий)', t: 'pct' }, { k: 'extrAg', l: 'Извлечение Ag, % (необязательно; только для плановых партий)', t: 'pct' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }, { k: 'comment', l: 'Комментарий', t: 'text' }] },
   { key: 'rules', name: 'Правила начислений', sec: 'proc', stage: 'mvp1', desc: 'График начисления металла на счёт: доля от массы по нашей химии и срок (рабочие или календарные дни) после приёмки в переработку. К партии применяются правила с её типом выходной продукции и видом сырья (пусто — для всех видов сырья договора); в каждом таком наборе ровно одно финальное правило на металл.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'contractId', l: 'Договор переработки', t: 'ref', ref: 'procContracts', key: true }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'prelim · final', key: true }, { k: 'seq', l: 'Порядковый номер', t: 'num' }, { k: 'days', l: 'Срок, дней', t: 'num', key: true }, { k: 'dayUnit', l: 'Дни', t: 'enum', vals: 'work (рабочие) · cal (календарные)', key: true }, { k: 'outputProductId', l: 'Тип выходной продукции (обязателен, по умолчанию АДМ)', t: 'ref', ref: 'productTypes', key: true }, { k: 'productIds', l: 'Вид сырья (пусто — все виды сырья договора)', t: 'list', ref: 'productTypes' }, { k: 'share', l: 'Доля от массы по нашей химии, %', t: 'pct', key: true }] },
-  { key: 'shipments', name: 'Отгрузки МПФ', sec: 'proc', stage: 'mvp1', desc: 'Физическая отправка сырья (или с промежуточного передела) переработчику. Собственника у отгрузки нет — он задаётся в каждой партии; в одной отгрузке могут быть партии разных собственников и несколько спецификаций.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Отправлена · Прибыла · В переработке · Завершена переработка · Отмена отправки', key: true }, { k: 'groupId', l: 'Группа собственников (от отправителя)', t: 'ref', ref: 'groups' }, { k: 'fromLocId', l: 'Откуда', t: 'ref', ref: 'locations', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productId', l: 'Вид сырья', t: 'ref', ref: 'productTypes', key: true }, { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'sentPlan', l: 'Отправка план', t: 'date' }, { k: 'sentFact', l: 'Отправка факт', t: 'date', key: true }, { k: 'arrPlan', l: 'Прибытие план', t: 'date' }, { k: 'arrFact', l: 'Прибытие факт', t: 'date' }, { k: 'acceptLagDays', l: 'Срок приёмки, дней от прибытия (для плана)', t: 'num', key: true }, { k: 'acceptPlan', l: 'Приёмка в переработку план', t: 'date' }, { k: 'acceptFact', l: 'Приёмка факт', t: 'date', key: true }, { k: 'endPlan', l: 'Завершение переработки план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'docs', l: 'Документы', t: 'list' }, { k: 'managerId', l: 'Ответственный', t: 'ref', ref: 'users' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
-  { key: 'lots', name: 'Партии', sec: 'proc', stage: 'mvp1', desc: 'Единица учёта внутри отгрузки: спецификация × собственник. Пока спецификации нет — партия «без спецификации»: собственник × происхождение с примерными массами, без проводок; спецификация уточняет её на месте. Своя химия (наша, переработчика, арбитраж, итог), плановый и итоговый выход, свой договор переработки. Спецификация на нескольких собственников = несколько партий с одинаковыми реквизитами и долями в %.', fields: [{ k: 'id', l: 'Номер (отгрузка/№)', t: 'id', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments', key: true }, { k: 'assetId', l: 'Собственник партии', t: 'ref', ref: 'assets', key: true }, { k: 'specNo', l: '№ спецификации (документ ГОКа)', t: 'str', key: true }, { k: 'shareAu', l: 'Доля собственника в спецификации Au, %', t: 'num' }, { k: 'shareAg', l: 'Доля собственника в спецификации Ag, %', t: 'num' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'как у отгрузки', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num', key: true }, { k: 'procContractId', l: 'Договор переработки (по собственнику партии, фиксируется при приёмке)', t: 'ref', ref: 'procContracts', key: true }, { k: 'noSpec', l: 'Без спецификации: ХЧ внесён примерно, уточняется спецификацией', t: 'enum', vals: 'да · нет', key: true }, { k: 'extrPlan', l: 'Плановое извлечение (с v1.9.8 всегда 100 %: к выходу — масса по нашей химии)', t: 'calc' }, { k: 'finalConfirmed', l: 'Итог подтверждён', t: 'bool', key: true }, { k: 'finalSource', l: 'Источник итога', t: 'enum', vals: 'our · proc · arb' }, { k: 'arbitrationRequired', l: 'Требуется арбитраж', t: 'bool' }, { k: 'endPlan', l: 'Завершение план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'specOur', l: 'Наша спецификация', t: 'file' }, { k: 'specProc', l: 'Спецификация приёмки', t: 'file' }, { k: 'specArb', l: 'Заключение арбитража', t: 'file' }, { k: 'docs', l: 'Документы по партии', t: 'list' }, { k: 'confirmedBy', l: 'Кто подтвердил итог', t: 'ref', ref: 'users' }, { k: 'confirmedAt', l: 'Когда подтверждён', t: 'date' }, ...LOT_METAL_FIELDS(), { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
+  { key: 'shipments', name: 'Отгрузки МПФ', sec: 'proc', stage: 'mvp1', desc: 'Физическая отправка сырья (или с промежуточного передела) переработчику. Собственника у отгрузки нет — он задаётся в каждой партии; в одной отгрузке могут быть партии разных собственников и несколько спецификаций.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Отправлена · Прибыла · В переработке · Завершена переработка · Отмена отправки', key: true }, { k: 'groupId', l: 'Группа собственников (от отправителя)', t: 'ref', ref: 'groups' }, { k: 'fromLocId', l: 'Откуда', t: 'ref', ref: 'locations', key: true }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors', key: true }, { k: 'productId', l: 'Вид сырья', t: 'ref', ref: 'productTypes', key: true }, { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'carrierId', l: 'Перевозчик', t: 'ref', ref: 'carriers' }, { k: 'sentPlan', l: 'Отправка план', t: 'date' }, { k: 'sentFact', l: 'Отправка факт', t: 'date', key: true }, { k: 'arrPlan', l: 'Прибытие план', t: 'date' }, { k: 'arrFact', l: 'Прибытие факт', t: 'date' }, { k: 'acceptLagDays', l: 'Срок приёмки, дней от прибытия (для плана)', t: 'num', key: true }, { k: 'planLog', l: 'Журнал плана отгрузки: дата · плановая отправка · откуда · переработчик · вид сырья', t: 'list' }, { k: 'acceptPlan', l: 'Приёмка в переработку план', t: 'date' }, { k: 'acceptFact', l: 'Приёмка факт', t: 'date', key: true }, { k: 'endPlan', l: 'Завершение переработки план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'docs', l: 'Документы', t: 'list' }, { k: 'managerId', l: 'Ответственный', t: 'ref', ref: 'users' }, { k: 'cancelReason', l: 'Причина отмены', t: 'text' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
+  { key: 'lots', name: 'Партии', sec: 'proc', stage: 'mvp1', desc: 'Единица учёта внутри отгрузки: спецификация × собственник. Пока спецификации нет — партия «по плану»: массы из плана отгрузок, без проводок; спецификация заменяет их фактическими в той же записи, журнал плана остаётся. Своя химия (наша, переработчика, арбитраж, итог), плановый и итоговый выход, свой договор переработки. Спецификация на нескольких собственников = несколько партий с одинаковыми реквизитами и долями в %.', fields: [{ k: 'id', l: 'Номер (отгрузка/№)', t: 'id', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments', key: true }, { k: 'assetId', l: 'Собственник партии', t: 'ref', ref: 'assets', key: true }, { k: 'specNo', l: '№ спецификации (документ ГОКа)', t: 'str', key: true }, { k: 'shareAu', l: 'Доля собственника в спецификации Au, %', t: 'num' }, { k: 'shareAg', l: 'Доля собственника в спецификации Ag, %', t: 'num' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'как у отгрузки', key: true }, { k: 'ligMass', l: 'Лигатурная масса, г', t: 'num', key: true }, { k: 'procContractId', l: 'Договор переработки (по собственнику партии, фиксируется при приёмке)', t: 'ref', ref: 'procContracts', key: true }, { k: 'noSpec', l: 'По плану (спецификации ещё нет): массы из плана отгрузок, спецификация заменяет их фактическими. Статус такой партии — только «Планируется» или «Отмена отправки»', t: 'enum', vals: 'да · нет', key: true }, { k: 'planLog', l: 'Журнал плана: дата · собственник · происхождение · лигатура · Au · Ag. Одна запись на день; остаётся после спецификации', t: 'list' }, { k: 'extrPlan', l: 'Плановое извлечение (с v1.9.8 всегда 100 %: к выходу — масса по нашей химии)', t: 'calc' }, { k: 'finalConfirmed', l: 'Итог подтверждён', t: 'bool', key: true }, { k: 'finalSource', l: 'Источник итога', t: 'enum', vals: 'our · proc · arb' }, { k: 'arbitrationRequired', l: 'Требуется арбитраж', t: 'bool' }, { k: 'endPlan', l: 'Завершение план', t: 'date' }, { k: 'endFact', l: 'Завершение факт', t: 'date' }, { k: 'specOur', l: 'Наша спецификация', t: 'file' }, { k: 'specProc', l: 'Спецификация приёмки', t: 'file' }, { k: 'specArb', l: 'Заключение арбитража', t: 'file' }, { k: 'docs', l: 'Документы по партии', t: 'list' }, { k: 'confirmedBy', l: 'Кто подтвердил итог', t: 'ref', ref: 'users' }, { k: 'confirmedAt', l: 'Когда подтверждён', t: 'date' }, ...LOT_METAL_FIELDS(), { k: 'outputProductId', l: 'Тип выходной продукции', t: 'ref', ref: 'productTypes' }, { k: 'groupId', l: 'Группа (вычисл.)', t: 'ref', ref: 'groups' }] },
   { key: 'accruals', name: 'Начисления', sec: 'proc', stage: 'mvp1', desc: 'Плановые и фактические начисления металла на учётный счёт по партии и правилу; исполненное начисление порождает транзакцию.', fields: [{ k: 'id', l: 'Номер', t: 'id', key: true }, { k: 'lotId', l: 'Партия', t: 'ref', ref: 'lots', key: true }, { k: 'shipmentId', l: 'Отгрузка', t: 'ref', ref: 'shipments' }, { k: 'metal', l: 'Металл', t: 'ref', ref: 'metals', key: true }, { k: 'type', l: 'Тип', t: 'enum', vals: 'prelim · final', key: true }, { k: 'seq', l: 'Очерёдность', t: 'num' }, { k: 'ruleId', l: 'Правило', t: 'ref', ref: 'rules' }, { k: 'share', l: 'Доля правила на момент приёмки, % («срез»)', t: 'pct' }, { k: 'accountId', l: 'Учётный счёт металла', t: 'ref', ref: 'accounts', key: true }, { k: 'planDate', l: 'Дата план', t: 'date', key: true }, { k: 'planMass', l: 'Масса план, г', t: 'num', key: true }, { k: 'calcMass', l: 'Расчётная масса (итог − предв.), г', t: 'num' }, { k: 'factDate', l: 'Дата факт', t: 'date' }, { k: 'factMass', l: 'Масса факт, г', t: 'num', key: true }, { k: 'status', l: 'Статус', t: 'enum', vals: 'Планируется · Ждёт итоговых показателей · Исполнено · Отменено', key: true }, { k: 'assetId', l: 'Собственник', t: 'ref', ref: 'assets' }, { k: 'procId', l: 'Переработчик', t: 'ref', ref: 'processors' }, { k: 'comment', l: 'Комментарий', t: 'text' }, { k: 'sourceId', l: 'Происхождение (компания; по умолчанию собственник)', t: 'ref', ref: 'assets' }] },
 
   /* ---------- реализация ---------- */
@@ -5234,6 +5367,38 @@ function viewMetalPlan() {
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.15', items: [
+    'Плановую отгрузку видно сразу: у неё плашка статуса пунктиром и со словом «Плановая» — в списке, в карточке и в канбане',
+    'В разделе «Начисления» прогноз по умолчанию показывает только партии со спецификацией; плановые включаются переключателем',
+    'В разделе «Партии» появился отбор «Спецификация: есть / ещё нет (по плану)»',
+  ] },
+  { v: '1.9.14', items: [
+    'Вместо «примерно» — слова заказчика: отгрузка «плановая», партия «по плану», кнопки «Внести по плану» и «Изменить план»',
+    'В плановой отгрузке может быть несколько партий одного собственника и происхождения — каждая строка отдельная партия',
+    'Лигатура у плановой партии обязательна, содержание Au и Ag в процентах считается само и видно в строке',
+    'У плановой отгрузки в «Редактировать» меняется всё: откуда, переработчик, вид сырья, перевозчик, даты',
+    'Плановая партия, которая не поехала, не удаляется, а отменяется и остаётся в плане. Удаляется только строка, заведённая в тот же день',
+    'У партии появился журнал плана: какой она была по плану и когда план меняли. После спецификации в карточке партии видно «по плану — по спецификации — отклонение»',
+    'Отчёт «план-факт» и срез плана на дату пока не сделаны: данные для них уже копятся',
+  ] },
+  { v: '1.9.13', items: [
+    'Блок «Партии» в отгрузке подстраивается под состояние: партий нет — выбор «Добавить спецификацию» или «Внести примерно»; массы примерные — «Изменить примерные массы» рядом со спецификацией; всё по спецификации — только спецификация',
+    'Вместо «ХЧ без спецификации» везде одно слово — «примерно»: кнопки, форма «Примерные массы», плашка в таблице партий',
+    'Форма спецификации показывает под каждой строкой, что было примерно. В строке можно поменять не только цифры, но и собственника с происхождением — уточняется та же партия, номер не меняется',
+    'Примерные строки, которых нет в спецификации, не теряются молча: форма спрашивает — оставить примерными или убрать',
+    'В форме «Примерные массы» смена собственника или происхождения тоже правит ту же партию; в истории партии пишется «было → стало»',
+    'Сообщение при попытке отправить называет строки, на которые ещё нет спецификации',
+  ] },
+  { v: '1.9.12', items: [
+    'Разряды в полях с граммами видны прямо во время ввода: 10000 сразу становится 10 000',
+    'Так теперь во всех формах, где вводятся граммы: партии и химия, начисления, контракты, перемещения, лимиты, корректировки, акты сверки',
+    'В этих полях отключены всплывающие подсказки браузера с прошлыми значениями',
+  ] },
+  { v: '1.9.11', items: [
+    'Отгрузку без спецификации нельзя отправить никаким способом: у неё доступны только статусы «Планируется» и «Отмена отправки»',
+    'Закрыта ручная смена статуса администратором для таких отгрузок и партий: в списке статусов остались только допустимые',
+    '«Отметить отправку» теперь недоступна и для отгрузки, в которой партий нет совсем',
+  ] },
   { v: '1.9.10', items: [
     'Отгрузка без спецификации устроена так же, как со спецификацией: каждая строка «собственник × происхождение» — партия, только с пометкой «без спецификации» и примерными массами',
     'В форме при галочке «Спецификации ещё нет» вносятся собственник, происхождение, Au, Ag и лигатура (необязательно) — без номера спецификации и без итогов',
@@ -5716,7 +5881,7 @@ function runAction(act, r, el) {
     case 'giisReport': return openForm({ title: 'Отчёт о переходе собственности в ГИИС ДМДК', tag: stage('proto'), note: '<div class="note info">5 календарных дней после передачи металла (блок 11 схемы процесса). В ТЗ отчётность не описана — показано как задача со сроком.</div>', fields: [{ name: 'date', label: 'Дата подачи', type: 'date', value: DB.today, required: true, max: DB.today }], submit: v => { salesContract(id).giisReported = v.date; logEvent('contract', id, 'Подан отчёт в ГИИС ДМДК ' + fmtD(v.date)); toast('Отчёт отмечен', 'ok'); }, submitLabel: 'Подано' });
     case 'rfmReport': return openForm({ title: 'Отчёт в Росфинмониторинг', tag: stage('proto'), note: '<div class="note info">3 рабочих дня после поступления денег (блок 11 схемы процесса).</div>', fields: [{ name: 'date', label: 'Дата подачи', type: 'date', value: DB.today, required: true, max: DB.today }], submit: v => { payment(id).rfmReported = v.date; logEvent('payment', id, 'Подан отчёт в Росфинмониторинг ' + fmtD(v.date)); toast('Отчёт отмечен', 'ok'); }, submitLabel: 'Подано' });
     case 'newRecon': return formNewRecon(r.page === 'accounts' ? id : null);
-    case 'reconCorrect': { const rc = DB.reconciliations.find(x => x.id === el.dataset.id); return openForm({ title: 'Корректировка по итогам сверки ' + rc.id, tag: stage('mvp1', '3.3.8'), note: `<div class="note warn">Администратор приводит остаток ${esc(accountName(account(rc.accountId)))} к выписке завода. Это ручная транзакция без документа-основания.</div>`, fields: [{ name: 'qty', label: 'Количество, г (со знаком)', type: 'number', step: '0.1', value: rc.diff, required: true }, { name: 'date', label: 'Дата', type: 'date', value: DB.today, required: true, max: DB.today }, { name: 'comment', label: 'Причина', type: 'textarea', value: 'По акту сверки ' + rc.id + ' за ' + rc.period + (rc.comment ? ': ' + rc.comment : ''), required: true, full: true }], submit: v => { addCorrection(account(rc.accountId), v.qty, v.date, v.comment); rc.status = 'Сверено'; rc.comment = (rc.comment ? rc.comment + '. ' : '') + 'Закрыто корректировкой ' + fmtD(v.date); toast('Корректировка проведена, акт закрыт', 'ok'); } }); }
+    case 'reconCorrect': { const rc = DB.reconciliations.find(x => x.id === el.dataset.id); return openForm({ title: 'Корректировка по итогам сверки ' + rc.id, tag: stage('mvp1', '3.3.8'), note: `<div class="note warn">Администратор приводит остаток ${esc(accountName(account(rc.accountId)))} к выписке завода. Это ручная транзакция без документа-основания.</div>`, fields: [{ name: 'qty', label: 'Количество, г (со знаком)', type: 'grams', step: '0.1', value: rc.diff, required: true }, { name: 'date', label: 'Дата', type: 'date', value: DB.today, required: true, max: DB.today }, { name: 'comment', label: 'Причина', type: 'textarea', value: 'По акту сверки ' + rc.id + ' за ' + rc.period + (rc.comment ? ': ' + rc.comment : ''), required: true, full: true }], submit: v => { addCorrection(account(rc.accountId), v.qty, v.date, v.comment); rc.status = 'Сверено'; rc.comment = (rc.comment ? rc.comment + '. ' : '') + 'Закрыто корректировкой ' + fmtD(v.date); toast('Корректировка проведена, акт закрыт', 'ok'); } }); }
     case 'editTolerance': return openForm({ title: 'Допуск полной оплаты', fields: [{ name: 'tol', label: 'Допуск, USD', type: 'number', step: '0.01', value: DB.params.payTolerance, required: true }], submit: v => { DB.params.payTolerance = v.tol; DB.deals.forEach(refreshDealStatus); toast('Допуск изменён, признаки оплаты пересчитаны', 'ok'); } });
   }
 }
