@@ -3420,9 +3420,9 @@ function formAccept(sh) {
 function viewLots() {
   return listPage({
     id: 'lots', title: 'Партии', titleExtra: stage('mvp1'), subtitle: 'Учётные партии внутри отгрузок: четыре разреза химии, плановый и итоговый выход.',
-    rows: (f => vis.lots().filter(l => f === 'old' ? planSuperseded(l) : !planSuperseded(l)))((UI.filters.lots || {}).spec),   // v1.9.16: плановые партии, заменённые фактом, — только по отдельному отбору
+    rows: vis.lots().filter(l => !planSuperseded(l)),   // v1.9.16: плановые партии отгрузки, по которой уже есть спецификация, в общем списке не показываются — они в карточке отгрузки, в блоке «План и факт»
     search: r => [r.id, assetName(r.assetId), procName(shipment(r.shipmentId).procId)].join(' '),
-    filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'spec', label: 'Спецификация', options: [{ value: 'fact', label: 'есть' }, { value: 'plan', label: 'ещё нет (по плану)' }, { value: 'old', label: 'план, заменённый фактом' }], get: r => planSuperseded(r) ? 'old' : r.noSpec ? 'plan' : 'fact' }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => r.assetId }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => shipment(r.shipmentId).procId }],
+    filters: [{ key: 'status', label: 'Статус', options: opt(['Планируется', 'Отправлена', 'Прибыла', 'В переработке', 'Завершена переработка', 'Отмена отправки']), get: r => r.status }, { key: 'spec', label: 'Спецификация', options: [{ value: 'fact', label: 'есть' }, { value: 'plan', label: 'ещё нет (по плану)' }], get: r => r.noSpec ? 'plan' : 'fact' }, { key: 'asset', label: 'Собственник', options: optAssets(), get: r => r.assetId }, { key: 'proc', label: 'Переработчик', options: optProcs(), get: r => shipment(r.shipmentId).procId }],
     quick: [{ key: 'arb', label: 'Требуется арбитраж', test: r => r.arbitrationRequired && !r.finalConfirmed }, { key: 'noconf', label: 'Без итоговых показателей', test: r => r.status === 'Прибыла' && !r.finalConfirmed }],
     cols: lotCols({ withShipment: true }), rowHref: r => H.lot(r.id), totals: true, defaultSort: { key: 'id', dir: 'desc' },
   });
@@ -3717,7 +3717,7 @@ function countLots(sh) { if (sh.status !== 'Отмена отправки') retu
 function lotCounts(l) { if (planSuperseded(l)) return false; if (l.status !== 'Отмена отправки') return true; const sh = shipment(l.shipmentId); return !sh || sh.status === 'Отмена отправки'; }
 function lotBadge(l) {   // статус партии; у плановой — её собственное состояние
   if (!l.noSpec || l.status === 'Отмена отправки') return badge(l.status);
-  return planSuperseded(l) ? '<span class="badge grey" title="Плановая партия: в отгрузке уже есть партии по спецификации. Сохранена как план">План · есть факт</span>' : '<span class="badge plan" title="Плановая партия: спецификации ещё нет">По плану</span>';
+  return `<span class="badge plan" title="${planSuperseded(l) ? 'Плановая партия: в отгрузке уже есть партии по спецификации, сохранена как план' : 'Плановая партия: спецификации ещё нет'}">По плану</span>`;
 }
 function lotsHead(sh) {
   const canAdd = ['Планируется', 'Отправлена', 'Прибыла'].includes(sh.status), planned = sh.status === 'Планируется' && !shipIsFact(sh);
@@ -3740,7 +3740,7 @@ function planFactBlock(sh, tid, plan, spec) {   // что было по план
   return `<div class="panel"><div class="pt"><h2>План и факт</h2><span class="muted small">плановые партии сохранены как план; в расчёты идут партии по спецификации</span></div>
     <table class="tbl compact"><thead><tr><th></th><th class="num">Партий</th><th class="num">Лигатура</th><th class="num">Au</th><th class="num">Ag</th></tr></thead><tbody>${row('По плану', p)}${row('По спецификациям', f)}<tr><td><b>Отклонение</b></td><td class="num">${dn > 0 ? '+' : dn < 0 ? '−' : ''}${Math.abs(dn)}</td><td class="num">${dev(f.lig, p.lig)}</td><td class="num">${dev(f.Au, p.Au)}</td><td class="num">${dev(f.Ag, p.Ag)}</td></tr></tbody></table>
     <div class="muted small" style="margin:10px 0 4px">Плановые партии</div>${table({ id: tid, compact: true, rows: plan, rowHref: r => H.lot(r.id), cols: [
-      { key: 'id', label: 'Партия', render: r => `<b>${esc(r.id)}</b>`, cls: 'nowrap' }, { key: 'st', label: 'Состояние', render: r => lotBadge(r), sortVal: r => r.status },
+      { key: 'id', label: 'Партия', render: r => `<b>${esc(r.id)}</b>` + (r.status === 'Отмена отправки' && sh.status !== 'Отмена отправки' ? ' <span class="muted small">убрана из плана</span>' : ''), cls: 'nowrap' },
       { key: 'asset', label: 'Собственник', val: r => assetName(r.assetId) }, { key: 'origin', label: 'Происхождение', render: r => originCell(r.assetId, r.sourceId) },
       { key: 'lig', label: 'Лиг. масса', num: true, sortVal: r => r.ligMass, render: r => fmtKg(r.ligMass) }, { key: 'au', label: 'Au', num: true, sortVal: r => r.Au_mass_our, render: r => fmtKg(r.Au_mass_our) }, { key: 'ag', label: 'Ag', num: true, sortVal: r => r.Ag_mass_our, render: r => fmtKg(r.Ag_mass_our) }] })}</div>`;
 }
@@ -5407,7 +5407,7 @@ const CHANGELOG = [
     'Отгрузка плановая, пока в ней только плановые партии. С первой спецификацией она становится фактической и идёт по статусам; плановые партии сохраняются как план и в расчёты больше не идут',
     'В карточке фактической отгрузки появился блок «План и факт»: по плану, по спецификациям, отклонение',
     'Плановые партии получают свои номера с буквой «П» (ОТ-031/П1); партии по спецификации нумеруются с единицы',
-    'В разделе «Партии» плановые партии, заменённые фактом, скрыты по умолчанию и доступны отдельным отбором',
+    'Плановые партии отгрузки, по которой внесена спецификация, в общем списке «Партии» не показываются: они видны в карточке отгрузки, в блоке «План и факт»',
     'Исправлено: отгрузка с отменённой плановой партией не доходила до статуса «Завершена переработка»',
     'Партии, заменённые спецификацией в прежних версиях, при открытии разделяются на плановую и фактическую',
   ] },
