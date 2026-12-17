@@ -5323,8 +5323,9 @@ function viewMetalPlan() {
   const st = UI.filters.mplan || (UI.filters.mplan = { q: '' });
   const variant = MPLAN_VARIANTS.some(v => v.key === st.variant) ? st.variant : 'feed';
   const from = st.from && st.from >= DB.today ? st.from : DB.today; const to = st.to && st.to >= from ? st.to : addDays(from, 90);
-  const withForecast = st.forecast !== 'off'; const assetF = st.asset && st.asset !== '*' ? st.asset : null; const metalF = st.metal && st.metal !== '*' ? st.metal : null;
+  const withForecast = st.forecast !== 'off'; const withPlan = withForecast && st.plan !== 'off'; const assetF = st.asset && st.asset !== '*' ? st.asset : null; const metalF = st.metal && st.metal !== '*' ? st.metal : null;
   let all = metalOutputs(DB.today, to, { forecast: withForecast });   // всё с сегодняшнего дня: то, что выйдет до начала периода, уходит в «свободно на начало»
+  if (!withPlan) all = all.filter(r => !r.estimate);   // v1.9.20: плановые отгрузки (спецификации ещё нет) можно выключить отдельно
   if (assetF) all = all.filter(r => r.assetId === assetF); if (metalF) all = all.filter(r => r.metal === metalF);
   const pre = all.filter(r => r.date < from); const rows = all.filter(r => r.date >= from);
   const startLabel = from === DB.today ? 'сейчас' : 'на начало ' + fmtD(from);
@@ -5339,8 +5340,9 @@ function viewMetalPlan() {
   const toolbar = `<div class="toolbar" style="margin-bottom:6px">${vtabs}<span class="spacer"></span><label class="small muted">с&nbsp;<input type="date" data-filter="mplan|from" value="${from}" min="${DB.today}"></label><label class="small muted">по&nbsp;<input type="date" data-filter="mplan|to" value="${to}" min="${from}"></label>
     <select data-filter="mplan|asset"><option value="*">Собственник: все</option>${ownerAssets().filter(a => canSee(a.groupId)).map(a => `<option value="${a.id}" ${assetF === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>
     <select data-filter="mplan|metal"><option value="*">Металл: оба</option>${METALS.map(m => `<option value="${m}" ${metalF === m ? 'selected' : ''}>${m}</option>`).join('')}</select>
-    <span class="chip" data-filter-set="mplan|forecast|${withForecast ? 'off' : 'on'}" style="${withForecast ? '' : 'background:var(--grey-bg);color:var(--muted)'}" title="Отгрузки, ещё не принятые заводом: плановые, в пути, прибывшие. Их выход — прогноз от ожидаемой даты приёмки">непринятые отгрузки ${withForecast ? '✓' : '✕'}</span></div>
-    <div class="small muted" style="margin-bottom:12px">${esc(MPLAN_VARIANTS.find(v => v.key === variant).hint)}. Только аффинажные заводы. ${withForecast ? 'Строки по непринятым отгрузкам помечены «прогноз».' : 'Непринятые отгрузки выключены — виден только металл по партиям, уже принятым заводом.'}</div>`;
+    <span class="chip" data-filter-set="mplan|forecast|${withForecast ? 'off' : 'on'}" style="${withForecast ? '' : 'background:var(--grey-bg);color:var(--muted)'}" title="Отгрузки, ещё не принятые заводом: плановые, в пути, прибывшие. Их выход — прогноз от ожидаемой даты приёмки">непринятые отгрузки ${withForecast ? '✓' : '✕'}</span>
+    <span class="chip" ${withForecast ? `data-filter-set="mplan|plan|${withPlan ? 'off' : 'on'}"` : ''} style="${withPlan ? '' : 'background:var(--grey-bg);color:var(--muted)'}${withForecast ? '' : ';opacity:.55;cursor:default'}" title="${withForecast ? 'Отгрузки, по которым спецификации ещё нет: массы и даты по плану' : 'Плановые отгрузки входят в непринятые — сначала включите их'}">плановые отгрузки ${withPlan ? '✓' : '✕'}</span></div>
+    <div class="small muted" style="margin-bottom:12px">${esc(MPLAN_VARIANTS.find(v => v.key === variant).hint)}. Только аффинажные заводы. ${withForecast ? 'Строки по непринятым отгрузкам помечены «прогноз».' + (withPlan ? '' : ' Плановые отгрузки выключены.') : 'Непринятые отгрузки выключены — виден только металл по партиям, уже принятым заводом.'}</div>`;
   const kpis = `<div class="grid3" style="margin-bottom:12px">
     <div class="kpi ok"><div class="kl"><span>Выйдет с заводов за период</span></div><div class="kv row2">${metals.map(m => `<span>${metalTag(m)} ${fmtKg(sumQ(r => r.metal === m))}</span>`).join('')}</div><div class="ks">${fmtD(from)} – ${fmtD(to)} · ${rows.length} начислений · ${new Set(rows.map(r => r.shipmentId)).size} отгрузок${withForecast ? ` · из них прогноз: ${metals.map(m => m + ' ' + fmtKg(sumQ(r => r.metal === m && r.kind === 'прогноз'))).join(', ')}` : ''}</div></div>
     <div class="kpi ${keys.some(k => k.opening < 0) ? 'warn' : ''}"><div class="kl"><span>Свободно ${startLabel}</span></div><div class="kv row2">${metals.map(m => `<span>${metalTag(m)} ${fmtKg(openSum(m))}</span>`).join('')}</div><div class="ks">${from === DB.today ? 'остаток счетов на заводах; контракты уже списаны' : `остаток сейчас ${metals.map(m => m + ' ' + fmtKg(r1(sum(keys.filter(k => k.metal === m), k => k.freeNow)))).join(', ')} + выйдет до ${fmtD(from)}: ${metals.map(m => m + ' ' + fmtKg(preSum(m))).join(', ')}`}${keys.some(k => k.opening < 0) ? ' · <span class="neg">есть продажи вперёд (минус)</span>' : ''}</div></div>
@@ -5388,11 +5390,14 @@ function viewMetalPlan() {
       </tbody></table></div></div>`).join('');
     body = `<div class="panel"><div class="pt"><h2>Сколько сможем продать к дате</h2><span class="muted small">свободно ${startLabel} (с учётом проданного вперёд) + выход нарастающим итогом; красный столбик — продано больше, чем выйдет</span></div><div class="grid2">${charts}</div></div>${tbl}`;
   }
-  return `${pageHeader({ title: 'План выхода металла', subtitle: 'Когда и сколько аффинированного металла выйдет на счета.' })}${toolbar}${kpis}${withForecast ? planGapsNote(sh => canSee(sh.groupId) && isRefinery(sh.procId) && (!assetF || activeLotsOf(sh).some(l => l.assetId === assetF))) : ''}${body}`;
+  return `${pageHeader({ title: 'План выхода металла', subtitle: 'Когда и сколько аффинированного металла выйдет на счета.' })}${toolbar}${kpis}${withForecast ? planGapsNote(sh => canSee(sh.groupId) && isRefinery(sh.procId) && (withPlan || !isPlanShip(sh)) && (!assetF || activeLotsOf(sh).some(l => l.assetId === assetF))) : ''}${body}`;
 }
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.20', items: [
+    'В «Плане выхода металла» появилась кнопка «плановые отгрузки»: ею можно убрать из плана отгрузки, по которым спецификации ещё нет, и оставить только то, что уже со спецификацией. По умолчанию включена',
+  ] },
   { v: '1.9.19', items: [
     'Форма «Добавить спецификацию» открывается пустой: номер, файл, итоговые массы и граммы в строке больше не подставляются. Собственник и происхождение по-прежнему выбраны по умолчанию',
   ] },
