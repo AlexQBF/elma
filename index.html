@@ -3565,13 +3565,6 @@ function viewAccruals() {
     quick: [{ key: 'wait', label: 'Ожидает итоговых показателей', test: isWaitingFinal }, { key: 'neg', label: 'Отрицательные', test: r => (r.factMass != null && r.factMass < 0) || (r.calcMass != null && r.calcMass < 0) }],
     cols: accrualCols({ withLot: true, withAsset: true }), rowHref: r => H.accrual(r.id), totals: true, defaultOrder: ACCRUAL_ORDER,
     note: `<div class="note info small">Календарь по плановой дате и фильтр «Ожидает итоговых показателей» — представления MVP-2; здесь фильтр реализован быстрой кнопкой.</div>`,
-    after: (() => {   // v1.9.15: настоящие начисления появляются только при приёмке. До неё — прогноз; по плановым партиям он нужен плану выхода металла, а здесь по умолчанию скрыт
-      const all = forecastAccruals(sh => canSee(sh.groupId)); if (!all.length) return planGapsNote(sh => canSee(sh.groupId));
-      const st = UI.filters.accrfc || (UI.filters.accrfc = { q: '' }), kind = st.kind || 'spec';
-      const nSpec = all.filter(f => !f.estimate).length, nPlan = all.length - nSpec, fc = kind === 'spec' ? all.filter(f => !f.estimate) : kind === 'plan' ? all.filter(f => f.estimate) : all;
-      const seg = (v, label, n) => `<button class="btn sm ${kind === v ? 'on' : ''}" data-filter-set="accrfc|kind|${v}">${label} <span class="muted">${n}</span></button>`;
-      return `<div class="panel" style="margin-top:14px"><div class="pt"><h2>Прогноз начислений по отгрузкам до приёмки</h2><div class="btn-group" style="flex:none">${seg('spec', 'Со спецификацией', nSpec)}${seg('plan', 'По плану', nPlan)}${seg('all', 'Все', all.length)}</div></div><div class="muted small" style="margin:-2px 0 8px">Виртуальные: в базе не хранятся, при приёмке заменяются начислениями. Считаются от ожидаемой даты приёмки по правилам договора.</div>${table({ id: 'accrfc', compact: true, cols: forecastCols({ withLot: true, withAsset: true }), rows: fc, totals: true, defaultSort: { key: 'planDate', dir: 'asc' }, empty: kind === 'spec' ? 'По партиям со спецификацией прогноза нет' : 'Нет записей' })}${planGapsNote(sh => canSee(sh.groupId))}</div>`;
-    })(),
   });
 }
 function viewAccrual(id) {
@@ -5400,6 +5393,9 @@ function viewMetalPlan() {
 
 /* ---------- версии прототипа: новая запись добавляется в начало, APP_VERSION = версия первой записи ---------- */
 const CHANGELOG = [
+  { v: '1.9.18', items: [
+    'Из раздела «Начисления» убран нижний блок «Прогноз начислений по отгрузкам до приёмки»: в разделе остались только настоящие начисления. Прогноз по непринятым отгрузкам смотрим в «Плане выхода металла» и в карточках отгрузки, партии и счёта',
+  ] },
   { v: '1.9.17', items: [
     'Справочник «Сроки доставки» делается сразу, в первом этапе: метка MVP-2 снята. По нему считается плановое прибытие, а от него — план выхода металла',
     'В «Отгрузках МПФ» и «Начислениях» убран вид «Канбан», остаётся таблица. На расчёты, статусы и проводки это не влияет',
